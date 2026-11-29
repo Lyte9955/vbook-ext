@@ -733,13 +733,14 @@ function sanitizeTranslationOutput(text, original, to) {
     return out.trim();
 }
 
-function qtAlreadyKnowsTranslation(src, tgt) {
+function qtAlreadyKnowsTranslation(src, tgt, isNameKind) {
     try {
         if (typeof Qt === "undefined" || !Qt || typeof Qt.translate !== "function") return false;
         var res = Qt.translate(src, "vi", { source: "chapterContent", first_capitalize: false });
-        var out = res && res.translateText ? String(res.translateText).replace(/\s+/g, " ").trim().toLowerCase() : "";
-        var want = String(tgt || "").replace(/\s+/g, " ").trim().toLowerCase();
-        return Boolean(out && want && out === want);
+        var out = res && res.translateText ? String(res.translateText).replace(/\s+/g, " ").trim() : "";
+        var want = String(tgt || "").replace(/\s+/g, " ").trim();
+        if (!out || !want) return false;
+        return isNameKind ? (out === want) : (out.toLowerCase() === want.toLowerCase());
     } catch (e) {
         return false;
     }
@@ -820,7 +821,7 @@ function syncItemsToQtDictionary(items, isChinese, to, bookId) {
         if (qtNames[src] || qtVp[src]) continue;
         var isNameKind = (kind === "character" || kind === "place" || kind === "organization");
         if (!isNameKind && (!allowTermSync || src.length < 3)) continue;
-        if (qtAlreadyKnowsTranslation(src, tgt)) continue;
+        if (qtAlreadyKnowsTranslation(src, tgt, isNameKind)) continue;
 
         if (pending) {
             if (!pending[src]) {
@@ -873,12 +874,14 @@ function persistTranslationMemory(context, input, items) {
 
         var source = String(item.source || "").trim();
         var target = String(item.target || "").trim();
-        if (!source || !target || context.existing[source]) continue;
+        if (!source || !target) continue;
         if (source.length > 80 || target.length > 160) continue;
         if (!translationIsMemoryTerm(source, target, input, context.chinese)) continue;
         if (containsChinese(target) && !translationWritesHan(context.to)) continue;
 
         var kind = normalizeMemoryKind(item.kind);
+        qtSyncItems.push({ source: source, target: target, kind: kind });
+        if (context.existing[source]) continue;
         var note = oneLine(String(item.note || ""));
         if (note.length > 300) note = note.substring(0, 300);
 
@@ -886,15 +889,14 @@ function persistTranslationMemory(context, input, items) {
             key: source,
             value: JSON.stringify({ target: target, kind: kind, note: note })
         });
-        qtSyncItems.push({ source: source, target: target, kind: kind });
         context.existing[source] = true;
     }
 
-    if (records.length === 0) return;
-
-    try {
-        localDatabase.upsertAll(context.bookId, TRANSLATION_MEMORY_TABLE, records);
-    } catch (e) {}
+    if (records.length > 0) {
+        try {
+            localDatabase.upsertAll(context.bookId, TRANSLATION_MEMORY_TABLE, records);
+        } catch (e) {}
+    }
 
     syncItemsToQtDictionary(qtSyncItems, context.chinese, context.to, context.bookId);
 }

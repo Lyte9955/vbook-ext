@@ -476,6 +476,36 @@ test("14. v41: QT filter skips terms by default, skips 2-char & Qt-known terms w
     return "3-layer QT filter OK";
 });
 
+// 15. v42: Case-sensitive Names check (lowercase Han-Viet still synced) + backfill existing memory
+test("15. v42: Names sync despite lowercase Han-Viet in Qt.translate + backfill existing memory", () => {
+    const addedNames = [];
+    const mockBook = {
+        getInfo: () => ({ id: "book_test", lastReadChapterIndex: 1 }),
+        getNames: () => ({}),
+        getQtNames: () => ({}),
+        getQtVietPhrases: () => ({}),
+        addQtName: (w, t) => { addedNames.push([w, t]); },
+        addQtVietPhrase: () => {}
+    };
+    const mockQt = {
+        translate: (src) => {
+            if (src === "沈冰淼") return { translateText: "thẩm băng miểu" }; // lowercase Han-Viet fallback -> must still add Name!
+            if (src === "林御") return { translateText: "Lâm Ngự" };          // exact capitalized Name -> skip
+            return { translateText: "" };
+        }
+    };
+    const ctx = loadSandbox({ sync_memory_to_qt: "true", qt_sync_min_hits: "1" }, {}, null, { localBook: mockBook, Qt: mockQt });
+    ctx.load("translate.js");
+    const orig = "沈冰淼 và 林御 đang đứng ở cửa.";
+    // Even though 沈冰淼 is already in context.existing (learned in v37-v38), it must backfill to QT Names!
+    ctx.persistTranslationMemory({ bookId: "book_test", chinese: true, to: "vi", existing: { "沈冰淼": true } }, orig, [
+        { source: "沈冰淼", target: "Thẩm Băng Miểu", kind: "character" },
+        { source: "林御", target: "Lâm Ngự", kind: "character" }
+    ]);
+    assert.deepStrictEqual(addedNames, [["沈冰淼", "Thẩm Băng Miểu"]]);
+    return "Case-sensitive Names + backfill OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

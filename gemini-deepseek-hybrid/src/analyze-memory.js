@@ -387,9 +387,9 @@ function analysisSyncToQt(items, chinese, chineseTarget, bookId) {
         try {
             if (typeof Qt !== "undefined" && Qt && typeof Qt.translate === "function") {
                 var qtRes = Qt.translate(src, "vi", { source: "chapterContent", first_capitalize: false });
-                var qtOut = qtRes && qtRes.translateText ? String(qtRes.translateText).replace(/\s+/g, " ").trim().toLowerCase() : "";
-                var wantOut = tgt.replace(/\s+/g, " ").trim().toLowerCase();
-                if (qtOut && wantOut && qtOut === wantOut) continue;
+                var qtOut = qtRes && qtRes.translateText ? String(qtRes.translateText).replace(/\s+/g, " ").trim() : "";
+                var wantOut = tgt.replace(/\s+/g, " ").trim();
+                if (qtOut && wantOut && (isNameKind ? (qtOut === wantOut) : (qtOut.toLowerCase() === wantOut.toLowerCase()))) continue;
             }
         } catch (eQt) {}
 
