@@ -466,11 +466,14 @@ function loadTranslationMemory(text, from, to, source) {
     } catch (databaseError) {}
 
     // The book's QT names and VietPhrases are Chinese-to-Vietnamese dictionaries.
+    // Khi bật 3.5 (QT-Polish), Qt.translate đã áp sẵn bộ Names/VietPhrase của QT vào bản thô -> bỏ qua để giảm input token.
     if (context.chinese && to === "vi") {
         try {
             addBookDictionary(context, text, localBook.getNames(), "name");
-            addBookDictionary(context, text, localBook.getQtNames(), "name");
-            addBookDictionary(context, text, localBook.getQtVietPhrases(), "term");
+            if (!readBoolean("qt_polish_mode", false)) {
+                addBookDictionary(context, text, localBook.getQtNames(), "name");
+                addBookDictionary(context, text, localBook.getQtVietPhrases(), "term");
+            }
         } catch (dictionaryError) {}
     }
 

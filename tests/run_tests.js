@@ -506,6 +506,58 @@ test("15. v42: Names sync despite lowercase Han-Viet in Qt.translate + backfill 
     return "Case-sensitive Names + backfill OK";
 });
 
+// 16. v43: Repeated generic 429 (rpmStreak >= 2) escalates to RPD until Pacific midnight
+test("16. v43: Repeated generic 429 escalates from RPM (62s) to RPD (midnight PT)", () => {
+    let now = 1700000000000;
+    function FakeDate() { return { getTime: () => now }; }
+    FakeDate.now = () => now;
+    const store = {};
+    const ctx = loadSandbox(
+        { free_tier_model_cascade: "false", sequential_key_order: "true" },
+        store,
+        () => ({ ok: false, status: 429, text: () => JSON.stringify({ error: { message: "Resource has been exhausted (e.g. check quota)." } }) }),
+        { Date: FakeDate }
+    );
+    ctx.load("llm.js");
+    // 1st generic 429 -> rpm (62s)
+    ctx.llmRequest(["AIza_only"], ctx.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 30000);
+    let st = JSON.parse(store.gemini_ft_state_v2);
+    let bKey = Object.keys(st.buckets)[0];
+    assert.strictEqual(st.buckets[bKey].coolReason, "rpm");
+    assert.strictEqual(st.buckets[bKey].rpmStreak, 1);
+
+    // Advance 70s (past 62s RPM cooldown) -> 2nd generic 429 -> escalates to rpd!
+    now += 70000;
+    ctx.llmRequest(["AIza_only"], ctx.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 30000);
+    st = JSON.parse(store.gemini_ft_state_v2);
+    assert.strictEqual(st.buckets[bKey].coolReason, "rpd");
+    assert.ok(st.buckets[bKey].coolUntil > now + 300000);
+    return "RPM->RPD escalation OK";
+});
+
+// 17. v43: QT-Polish skips duplicating getQtNames/getQtVietPhrases in <glossary>
+test("17. v43: QT-Polish skips duplicating QT dictionaries in glossary prompt", () => {
+    const mockBook = {
+        getInfo: () => ({ id: "book_test", lastReadChapterIndex: 1 }),
+        getNames: () => ({ "林御": "Lâm Ngự" }),
+        getQtNames: () => ({ "黎念": "Lê Niệm" }),
+        getQtVietPhrases: () => ({ "副本": "phó bản" })
+    };
+    const ctxOn = loadSandbox({ qt_polish_mode: "true", use_translation_memory: "true" }, {}, null, { localBook: mockBook });
+    ctxOn.load("translate.js");
+    const memOn = ctxOn.loadTranslationMemory("林御 và 黎念 đi 副本.", "zh-CN", "vi", "chapterContent");
+    assert.ok(memOn.prompt.includes("Lâm Ngự"));
+    assert.ok(!memOn.prompt.includes("Lê Niệm"));
+    assert.ok(!memOn.prompt.includes("phó bản"));
+
+    const ctxOff = loadSandbox({ qt_polish_mode: "false", use_translation_memory: "true" }, {}, null, { localBook: mockBook });
+    ctxOff.load("translate.js");
+    const memOff = ctxOff.loadTranslationMemory("林御 và 黎念 đi 副本.", "zh-CN", "vi", "chapterContent");
+    assert.ok(memOff.prompt.includes("Lê Niệm"));
+    assert.ok(memOff.prompt.includes("phó bản"));
+    return "QT-Polish prompt diet OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

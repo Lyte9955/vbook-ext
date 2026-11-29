@@ -790,12 +790,14 @@ function llmLoadState(now) {
                     }
                 }
                 var coolUntil = b.coolUntil && Number(b.coolUntil) > now ? Number(b.coolUntil) : 0;
-                if (recent.length > 0 || coolUntil > 0) {
+                var rpmStreak = Number(b.rpmStreak || 0);
+                if (recent.length > 0 || coolUntil > 0 || rpmStreak > 0) {
                     state.buckets[bKey] = {
                         ts: recent,
                         lastAt: recent.length > 0 ? recent[recent.length - 1] : (Number(b.lastAt) || 0),
                         coolUntil: coolUntil,
-                        coolReason: coolUntil > 0 ? String(b.coolReason || "") : ""
+                        coolReason: coolUntil > 0 ? String(b.coolReason || "") : "",
+                        rpmStreak: rpmStreak
                     };
                 }
             }
@@ -858,12 +860,14 @@ function llmSaveState(state) {
                 }
             }
             var coolUntil = b.coolUntil && Number(b.coolUntil) > now ? Number(b.coolUntil) : 0;
-            if (recent.length > 0 || coolUntil > 0) {
+            var rpmStreak = Number(b.rpmStreak || 0);
+            if (recent.length > 0 || coolUntil > 0 || rpmStreak > 0) {
                 compact.buckets[bKey] = {
                     ts: recent,
                     lastAt: recent.length > 0 ? recent[recent.length - 1] : (Number(b.lastAt) || 0),
                     coolUntil: coolUntil,
-                    coolReason: coolUntil > 0 ? String(b.coolReason || "") : ""
+                    coolReason: coolUntil > 0 ? String(b.coolReason || "") : "",
+                    rpmStreak: rpmStreak
                 };
             }
         }
@@ -1397,8 +1401,15 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                     if (totalAttempts > 0) totalAttempts--;
                     llmSaveState(state);
                 } else if (errInfo.kind === "rpm") {
-                    bucket.coolUntil = respTime + llmParseRetryDelayMs(response, rawText, LLM_COOLDOWN_RPM_MS);
-                    bucket.coolReason = "rpm";
+                    bucket.rpmStreak = Number(bucket.rpmStreak || 0) + 1;
+                    if (bucket.rpmStreak >= 2) {
+                        bucket.coolUntil = llmNextPacificMidnightMs(respTime);
+                        bucket.coolReason = "rpd";
+                        bucket.rpmStreak = 0;
+                    } else {
+                        bucket.coolUntil = respTime + llmParseRetryDelayMs(response, rawText, LLM_COOLDOWN_RPM_MS);
+                        bucket.coolReason = "rpm";
+                    }
                     if ((respTime - reqTime) < 8000 && quotaRotations < maxQuotaRotationsPerModel) {
                         quotaRotations++;
                         if (modelAttempts > 0) modelAttempts--;
@@ -1494,6 +1505,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
 
             bucket.coolUntil = 0;
             bucket.coolReason = "";
+            bucket.rpmStreak = 0;
             delete state.authDead[item.fp];
             if (state.modelOverload && state.modelOverload[apiModel]) {
                 delete state.modelOverload[apiModel];
