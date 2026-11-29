@@ -387,10 +387,11 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
     var dsState = llmLoadState(dsStart);
     var deadDsIdx = {};
     var lastError = "";
+    var triedCalls = 0;
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
         var attemptNow = new Date().getTime();
         var dsRem = dsBudget - (attemptNow - dsStart);
-        if (attempt > 0 && dsRem < 8000) break;
+        if (triedCalls > 0 && dsRem < 8000) break;
         var i = attempt % dsKeys.length;
         if (deadDsIdx[i]) continue;
         var dsFp = llmKeyFingerprint(dsKeys[i]);
@@ -398,9 +399,9 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             deadDsIdx[i] = true;
             continue;
         }
-        // Nếu lượt 1 dùng rescue model chậm bị 504/lỗi, lượt 2 tự hạ về model nhanh (deepseek-flash)
-        var activeModel = (attempt > 0 && dsModel !== fallbackModel) ? fallbackModel : dsModel;
-        var isSlowPrimaryDs = (attempt === 0 && dsModel !== fallbackModel && hasFallbackAttempt && !isShortSync);
+        // Nếu lượt gọi thực tế đầu tiên dùng rescue model chậm bị 504/lỗi, lượt sau tự hạ về model nhanh (deepseek-flash)
+        var activeModel = (triedCalls > 0 && dsModel !== fallbackModel) ? fallbackModel : dsModel;
+        var isSlowPrimaryDs = (triedCalls === 0 && dsModel !== fallbackModel && hasFallbackAttempt && !isShortSync);
         var attemptCap = isSlowPrimaryDs
             ? Math.min(timeout || 45000, 35000)
             : (timeout || 50000);
@@ -410,6 +411,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         body.model = activeModel;
         var payload = JSON.stringify(body);
         var dsReqAt = new Date().getTime();
+        triedCalls++;
         var response;
         try {
             response = fetch(endpoint, {
@@ -424,6 +426,10 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         } catch (e) {
             var dsErrSec = Math.round((new Date().getTime() - dsReqAt) / 1000);
             lastError = "DeepSeek [" + activeModel + "] (" + dsErrSec + "s): " + String(e);
+            continue;
+        }
+        if (!response) {
+            lastError = "DeepSeek [" + activeModel + "]: phản hồi rỗng từ fetch";
             continue;
         }
 
@@ -619,12 +625,6 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     var useBridge = llmReadBoolConfig("use_context_bridge", true);
     var intervalRaw = parseInt(llmReadConfig("deepseek_memory_interval", "3"), 10);
     var interval = isNaN(intervalRaw) || intervalRaw < 0 ? 3 : intervalRaw;
-    var count = llmPeekSyncCounter(bookId);
-    var includeMemory = interval > 0 && (count % interval === 1 || interval === 1);
-    if (!useBridge && !includeMemory) {
-        return { storyState: "", memory: [], mode: "off" };
-    }
-
     var ctxIntervalRaw = parseInt(llmReadConfig("context_sync_interval", "2"), 10);
     var ctxInterval = isNaN(ctxIntervalRaw) || ctxIntervalRaw < 1 ? 1 : ctxIntervalRaw;
     var tick = 1;
@@ -633,6 +633,12 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
         if (!isNaN(rawTick) && rawTick >= 0) tick = rawTick + 1;
         localStorage.setItem(LLM_CTX_TICK_PREFIX + String(bookId), String(tick));
     } catch (eTick) {}
+
+    var count = llmPeekSyncCounter(bookId);
+    var includeMemory = interval > 0 && ((tick - 1) % interval === 0 || interval === 1);
+    if (!useBridge && !includeMemory) {
+        return { storyState: "", memory: [], mode: "off" };
+    }
     if (!includeMemory && ctxInterval > 1 && ((tick - 1) % ctxInterval) !== 0) {
         return { storyState: "", memory: [], mode: "skip" };
     }
@@ -1412,6 +1418,10 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                     if (hasFallbackModel && totalNetworkErrors < LLM_MAX_TOTAL_NETWORK_RETRIES && (deadline - catchTime) >= 15000) break;
                     return { text: "", finishReason: "", error: lastError, keyIndex: -1, modelUsed: apiModel };
                 }
+                continue;
+            }
+            if (!response) {
+                lastError = "Gemini [" + apiModel + "] phản hồi rỗng từ fetch (key #" + (keyIndex + 1) + ")";
                 continue;
             }
 

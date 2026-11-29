@@ -1,7 +1,7 @@
 # Dự án vBook Extension: Gemini + DeepSeek Hybrid
 
 ## 1. Tổng quan & Trạng thái hiện tại
-- **Phiên bản hiện tại**: `v44` (19/19 test PASS).
+- **Phiên bản hiện tại**: `v45` (21/21 test PASS).
 - **Kho GitHub kệ vBook**: `Lyte9955/vbook-ext` (nhánh `main`).
 - **Link kệ trên vBook**: `https://raw.githubusercontent.com/Lyte9955/vbook-ext/main/plugin.json`
 - **App mục tiêu**: vBook Android `1.2.9` (APK tham khảo ở `tools/`, đã bị `.gitignore`).
@@ -16,7 +16,7 @@
 - `gemini-deepseek-hybrid/plugin.json`: `version` phải khớp `plugin.json` gốc và `src/status-check.js`.
 - `gemini-deepseek-hybrid/plugin.zip`: gốc zip chỉ chứa `icon.png`, `plugin.json`, `src/*.js`.
 - `scripts/build.py`: kiểm tra cú pháp, chạy test, đóng gói (`--bump` để tăng version).
-- `tests/run_tests.js`: 19 test mô phỏng runtime vBook trên Node.js.
+- `tests/run_tests.js`: 21 test mô phỏng runtime vBook trên Node.js.
 - Môi trường Windows: Node.js LTS + Git đã cài qua winget; cần nạp lại PATH (`Machine` + `User`) trước khi gọi `node`/`git`; dùng `python` (không phải `python3`).
 
 ## 3. Kiến trúc v40: "60 key Gemini gánh 99%, DeepSeek chỉ cứu hộ"

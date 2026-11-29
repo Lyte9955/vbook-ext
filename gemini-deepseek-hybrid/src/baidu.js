@@ -23,7 +23,8 @@ function baiduTranslateText(text, from, to) {
     if (!BAIDU_LANGUAGE_MAP[targetKey]) {
         return { text: "", error: "Baidu không hỗ trợ ngôn ngữ đích: " + targetKey };
     }
-    var sourceLanguage = from && from !== "auto" ? baiduLanguageCode(from) : baiduDetectLanguage(text);
+    var fromStr = String(from || "");
+    var sourceLanguage = fromStr && fromStr !== "auto" ? baiduLanguageCode(fromStr) : baiduDetectLanguage(text);
     var targetLanguage = BAIDU_LANGUAGE_MAP[targetKey];
     if (!sourceLanguage) sourceLanguage = "auto";
     return baiduRequestTranslation(text, sourceLanguage, targetLanguage, 0);
@@ -74,7 +75,7 @@ function baiduRequestTranslation(text, from, to, retryCount) {
         return { text: "", error: "Baidu lỗi kết nối: " + String(eNet) };
     }
 
-    if (!response.ok) {
+    if (!response || !response.ok) {
         localStorage.removeItem(BAIDU_TOKEN_KEY);
         return baiduRequestTranslation(text, from, to, retryCount + 1);
     }

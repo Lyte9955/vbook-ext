@@ -609,6 +609,56 @@ test("19. v44: Daily usage counter tracks models and displays in status-check", 
     return "Daily stats + PT day reset OK";
 });
 
+// 20. v45: Pronoun leak guard ignores benign compounds (nhíu mày, chân mày, tôi luyện) + TTS bracket spacing
+test("20. v45: Pronoun guard ignores benign compounds & sanitizeTranslationOutput spaces ]/”/】", () => {
+    const ctx = loadSandbox({}, {});
+    ctx.load("translate.js");
+    assert.strictEqual(ctx.countForbiddenVietnamesePronouns("Hắn nhíu mày, đôi chân mày khẽ giật, mặt mày tái nhợt sau khi tôi luyện."), 0);
+    assert.strictEqual(ctx.countForbiddenVietnamesePronouns("【Chúc mừng các bạn】"), 1);
+    const cleaned = ctx.sanitizeTranslationOutput("“Đứng lại!”Hắn nói.【Thông báo】Ngươi thắng.[Hệ thống]Xong.", "", "vi");
+    assert.ok(cleaned.includes("“Đứng lại!” Hắn nói."));
+    assert.ok(cleaned.includes("【Thông báo】 Ngươi thắng."));
+    assert.ok(cleaned.includes("[Hệ thống] Xong."));
+    return "Benign compounds + ]/”/】 spacing OK";
+});
+
+// 21. v45: Memory learning does not deadlock when 3.3=OFF and keeps cadence with 2.2b=2
+test("21. v45: Memory learning works with 3.3=OFF and keeps interval=3 cadence under 2.2b=2", () => {
+    let memCalls = 0;
+    const mkFetch = () => {
+        memCalls++;
+        return {
+            ok: true,
+            status: 200,
+            text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ story_state: "[BỐI CẢNH] Ổn. [XƯNG HÔ] ta - ngươi.", memory: [] }) }] } }] })
+        };
+    };
+    const ctx1 = loadSandbox(
+        { api_key_lines: "AIza1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "3", free_tier_model_cascade: "false" },
+        {},
+        mkFetch
+    );
+    ctx1.load("llm.js");
+    for (let i = 0; i < 4; i++) {
+        ctx1.llmDeepSeekSyncContextAndMemory("b1", "原文", "Bản dịch", "tiếng Trung", "tiếng Việt", "", 20000, ["AIza1"]);
+    }
+    assert.strictEqual(memCalls, 2); // fires on call 1 and 4
+
+    let fullModes = 0;
+    const ctx2 = loadSandbox(
+        { api_key_lines: "AIza1", enable_deepseek: "false", use_context_bridge: "true", context_sync_interval: "2", deepseek_memory_interval: "3", free_tier_model_cascade: "false" },
+        {},
+        mkFetch
+    );
+    ctx2.load("llm.js");
+    for (let i = 0; i < 4; i++) {
+        const r = ctx2.llmDeepSeekSyncContextAndMemory("b2", "原文", "Bản dịch", "tiếng Trung", "tiếng Việt", "", 20000, ["AIza1"]);
+        if (r.mode === "full") fullModes++;
+    }
+    assert.strictEqual(fullModes, 2); // fires on call 1 and 4 (cadence 3 preserved)
+    return "No deadlock + cadence preserved OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

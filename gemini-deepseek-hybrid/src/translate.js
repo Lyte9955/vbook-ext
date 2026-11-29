@@ -529,7 +529,7 @@ function addStoredMemoryLine(context, source, rawValue, text) {
                 var relationship = data.relationships[relationshipIndex];
                 if (!relationship || !relationship["with"] || !relationship.type) continue;
                 var relationshipText = oneLine(relationship["with"]) + ": " + oneLine(relationship.type);
-                var banPronounRe = /\b(?:tôi|tớ|cậu|mình|bạn|anh|em|chị|chú|cháu|bác|con|tao|mày)\b/i;
+                var banPronounRe = /(?:^|[\s,;:.\-\/()“"'])(?:tôi|tớ|cậu|mình|bạn|anh|em|chị|chú|cháu|bác|con|tao|mày)(?=$|[\s,;:.\-\/()”"'])/i;
                 var addrTo = oneLine(relationship.addressTo || "");
                 var addrFrom = oneLine(relationship.addressFrom || "");
                 if (addrTo && !(context.chinese && context.to === "vi" && banPronounRe.test(addrTo))) {
@@ -748,7 +748,7 @@ function sanitizeTranslationOutput(text, original, to) {
         out = out.replace(new RegExp("([" + L + "])\\.([" + U + "])", "g"), "$1. $2");
         out = out.replace(new RegExp("([" + L + "])\\.\\.\\.([" + L + "])", "g"), "$1... $2");
         out = out.replace(new RegExp("([" + L + ",.;:!\\?])([\u201C\u3010\(\[])", "g"), "$1 $2");
-        out = out.replace(new RegExp("([\u201D\u3011\)\]])([" + L + "])", "g"), "$1 $2");
+        out = out.replace(new RegExp("([\\u201D\\u3011)\\]])([" + L + "])", "g"), "$1 $2");
         out = out.replace(/[ \t]{2,}/g, " ");
         out = out.replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n");
         out = out.replace(/\n{3,}/g, "\n\n");
@@ -1434,8 +1434,11 @@ function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock) {
 function countForbiddenVietnamesePronouns(text) {
     var value = String(text || "");
     if (!value) return 0;
-    var re = /(?:^|[\s“"‘'(\[,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+mình|tụi\s+mình|bọn\s+tôi|các\s+bạn|bọn\s+em|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\].,;:!?—\-])/gi;
-    var matches = value.match(re);
+    // Loại bỏ các cụm danh/động từ phổ biến chứa "mày" / "tôi" (nhíu mày, chân mày, mặt mày, tôi luyện...)
+    var benignRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:(?:nhíu|cau|nhướng|giãn|chân|lông|đầu|mặt)\s+mày|mày\s+(?:ngài|liễu)|tôi\s+(?:luyện|thép)|vôi\s+tôi)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    var cleaned = value.replace(benignRe, " ");
+    var re = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+mình|tụi\s+mình|bọn\s+tôi|các\s+bạn|bọn\s+em|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    var matches = cleaned.match(re);
     return matches ? matches.length : 0;
 }
 
