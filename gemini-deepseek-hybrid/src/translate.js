@@ -161,6 +161,30 @@ function execute(text, from, to, source, model, style) {
         }
     }
 
+    // 1b. Kiểm tra lọt đại từ tiếng Việt bị cấm sau khi dịch (chỉ retry 1 lần nếu lọt >= 3 lần và còn thời gian)
+    if (hardPronounTail && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
+        var leakCount = countForbiddenVietnamesePronouns(finalText);
+        if (leakCount >= 3) {
+            var elapsedBeforePronoun = new Date().getTime() - chapterStartMs;
+            if (elapsedBeforePronoun <= CHAPTER_HARD_BUDGET_MS - 18000) {
+                var pRetryInst = systemInstruction +
+                    "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
+                    "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
+                var pTimeout = Math.max(15000, Math.min(45000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePronoun));
+                var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text);
+                if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
+                    var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
+                    if (retryLeaks < leakCount) {
+                        finalText = pRetry.text;
+                        if (typeof llmRecordError === "function") {
+                            llmRecordError("PRONOUN_FIX", "Đã dịch lại để sửa lọt đại từ (" + leakCount + " -> " + retryLeaks + ")");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 2. Xử lý các dòng bị đánh dấu [RETRY] TRƯỚC bước sửa sót chữ Hán để tránh rò rỉ [RETRY]
     if (hasRetryMarker(finalText)) {
         var elapsedBeforeMarker = new Date().getTime() - chapterStartMs;
@@ -1405,6 +1429,14 @@ function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock) {
         (hasPronounLock ? "; tuân thủ tuyệt đối <hard_pronoun_lock> ở cuối.\n" : ".\n") +
         "4) Chỉ trả về bản biên tập tiếng Việt hoàn chỉnh, không lặp lại thẻ <raw_chinese>/<qt_draft> và không giải thích.";
     return polishHeader + "\n\n" + String(baseInstruction || "");
+}
+
+function countForbiddenVietnamesePronouns(text) {
+    var value = String(text || "");
+    if (!value) return 0;
+    var re = /(?:^|[\s“"‘'(\[,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+mình|tụi\s+mình|bọn\s+tôi|các\s+bạn|bọn\s+em|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\].,;:!?—\-])/gi;
+    var matches = value.match(re);
+    return matches ? matches.length : 0;
 }
 
 function isUneditedQtEcho(output, qtDraft) {

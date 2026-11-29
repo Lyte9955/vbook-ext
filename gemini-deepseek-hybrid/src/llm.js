@@ -20,6 +20,7 @@ var LLM_DS_SYNC_COUNT_PREFIX = "gemini_ds_sync_cnt_v1_";
 var LLM_CTX_TICK_PREFIX = "gemini_ctx_tick_v1_";
 var LLM_QT_PENDING_PREFIX = "gemini_qt_pending_v1_";
 var LLM_QT_SYNC_LOG_PREFIX = "gemini_qt_synced_log_v1_";
+var LLM_DAILY_USAGE_KEY = "gemini_daily_usage_v1";
 var LLM_CONTEXT_BRIDGE_MAX_CHARS = 450;
 var LLM_STORY_STATE_MAX_CHARS = 900;
 
@@ -435,6 +436,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
         if (!response.ok) {
+            llmRecordDailyUsage("deepseek", false, dsRespTime);
             var msg = data && data.error && data.error.message ? String(data.error.message) : "";
             lastError = "DeepSeek [" + activeModel + "] HTTP " + response.status + " (" + dsRespSec + "s)" + (msg ? ": " + msg : "");
             if (DS_AUTH_STATUSES[response.status]) {
@@ -467,6 +469,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             lastError = "DeepSeek [" + activeModel + "] trả về rỗng (finish=" + (finish || "none") + (hasReasoning ? ", chỉ có reasoning" : "") + ")";
             continue;
         }
+        llmRecordDailyUsage("deepseek", true, dsRespTime);
         return { text: text, finishReason: finish, error: "", keyIndex: i };
     }
     return { text: "", finishReason: "", error: lastError || "Không có DeepSeek API key khả dụng", keyIndex: -1 };
@@ -711,6 +714,44 @@ function llmQtLoadSyncLog(bookId) {
     } catch (e) {
         return [];
     }
+}
+
+function llmPacificDayKey(now) {
+    var d = new Date((now || new Date().getTime()) - 8 * 3600000);
+    var y = d.getUTCFullYear();
+    var m = d.getUTCMonth() + 1;
+    var day = d.getUTCDate();
+    return String(y) + "-" + (m < 10 ? "0" + m : String(m)) + "-" + (day < 10 ? "0" + day : String(day));
+}
+
+function llmLoadDailyUsage(now) {
+    var today = llmPacificDayKey(now);
+    var empty = { day: today, models: {}, deepseek: { ok: 0, err: 0 } };
+    try {
+        var parsed = JSON.parse(String(localStorage.getItem(LLM_DAILY_USAGE_KEY) || "{}"));
+        if (!parsed || parsed.day !== today) return empty;
+        if (!parsed.models || typeof parsed.models !== "object") parsed.models = {};
+        if (!parsed.deepseek || typeof parsed.deepseek !== "object") parsed.deepseek = { ok: 0, err: 0 };
+        return parsed;
+    } catch (e) {
+        return empty;
+    }
+}
+
+function llmRecordDailyUsage(providerOrModel, ok, now) {
+    try {
+        var usage = llmLoadDailyUsage(now);
+        var key = String(providerOrModel || "unknown");
+        if (key === "deepseek") {
+            if (ok) usage.deepseek.ok = Number(usage.deepseek.ok || 0) + 1;
+            else usage.deepseek.err = Number(usage.deepseek.err || 0) + 1;
+        } else {
+            if (!usage.models[key]) usage.models[key] = { ok: 0, err: 0 };
+            if (ok) usage.models[key].ok = Number(usage.models[key].ok || 0) + 1;
+            else usage.models[key].err = Number(usage.models[key].err || 0) + 1;
+        }
+        localStorage.setItem(LLM_DAILY_USAGE_KEY, JSON.stringify(usage));
+    } catch (e) {}
 }
 
 // === Quản lý trạng thái Key & Quota theo cặp (Key, Model) cho Google Gemini Free Tier ===
@@ -1382,6 +1423,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
             try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
             if (!response.ok) {
+                llmRecordDailyUsage(apiModel, false, respTime);
                 var errInfo = llmClassifyError(response.status, rawText, data, respTime);
                 var gemRespSec = Math.round((respTime - reqTime) / 1000);
                 lastError = "Gemini [" + apiModel + "] HTTP " + response.status + " (" + gemRespSec + "s, key #" + (keyIndex + 1) + "): " + errInfo.message;
@@ -1512,6 +1554,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
             }
             state.stickyByBook[bookSlot] = item.fp;
             llmSaveState(state);
+            llmRecordDailyUsage(apiModel, true, respTime);
 
             var parsed = llmExtractGeminiOutput(data);
             return {

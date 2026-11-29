@@ -70,7 +70,8 @@ test("1. Static ES5/Rhino syntax scan across all src/*.js", () => {
 // 2. Circuit Breaker modelOverload
 test("2. Circuit Breaker skips overloaded heavy model on next chapter", () => {
     let now = 1700000000000;
-    function FakeDate() { return { getTime: () => now }; }
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
     FakeDate.now = () => now;
     const store = {};
     const called = [];
@@ -509,7 +510,8 @@ test("15. v42: Names sync despite lowercase Han-Viet in Qt.translate + backfill 
 // 16. v43: Repeated generic 429 (rpmStreak >= 2) escalates to RPD until Pacific midnight
 test("16. v43: Repeated generic 429 escalates from RPM (62s) to RPD (midnight PT)", () => {
     let now = 1700000000000;
-    function FakeDate() { return { getTime: () => now }; }
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
     FakeDate.now = () => now;
     const store = {};
     const ctx = loadSandbox(
@@ -556,6 +558,55 @@ test("17. v43: QT-Polish skips duplicating QT dictionaries in glossary prompt", 
     assert.ok(memOff.prompt.includes("Lê Niệm"));
     assert.ok(memOff.prompt.includes("phó bản"));
     return "QT-Polish prompt diet OK";
+});
+
+// 18. v44: Post-translation pronoun leak guard retries once when >= 3 forbidden pronouns leak
+test("18. v44: Pronoun leak guard retries and replaces leaked translation", () => {
+    let calls = 0;
+    const leaked = "Tôi nhìn anh ấy rồi hỏi: “Cậu có thấy cô ấy không?”";
+    const clean = "Ta nhìn hắn rồi hỏi: “Ngươi có thấy cô không?”";
+    const ctx = loadSandbox(
+        { api_key_lines: "AIza1", enable_deepseek: "false", use_context_bridge: "false", free_tier_model_cascade: "false" },
+        {},
+        () => {
+            calls++;
+            const out = calls === 1 ? leaked : clean;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: out }] } }] }) };
+        }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("我看着他问：“你看到她了吗？”", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(res.data, clean);
+    return "Pronoun leak 4 -> 0 fixed";
+});
+
+// 19. v44: Daily usage counter tracks per-model Gemini & DeepSeek and resets next PT day
+test("19. v44: Daily usage counter tracks models and displays in status-check", () => {
+    let now = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
+    FakeDate.now = () => now;
+    const store = {};
+    const ctx = loadSandbox({ api_key_lines: "AIza1", deepseek_api_key_lines: "sk-1", enable_deepseek: "true" }, store, null, { Date: FakeDate });
+    ctx.load("status-check.js");
+    ctx.llmRecordDailyUsage("gemini-3.5-flash-lite", true, now);
+    ctx.llmRecordDailyUsage("gemini-3.5-flash-lite", true, now);
+    ctx.llmRecordDailyUsage("gemini-3.5-flash-lite", false, now);
+    ctx.llmRecordDailyUsage("deepseek", true, now);
+    const st = ctx.execute();
+    assert.strictEqual(st.ok, true);
+    assert.ok(st.data.includes("Thống kê hôm nay"));
+    assert.ok(st.data.includes("gemini-3.5-flash-lite: 2 OK/1 lỗi"));
+    assert.ok(st.data.includes("DeepSeek: 1 OK"));
+
+    // Next PT day resets counters
+    now += 86400000;
+    const nextDay = ctx.llmLoadDailyUsage(now);
+    assert.strictEqual(Object.keys(nextDay.models).length, 0);
+    assert.strictEqual(nextDay.deepseek.ok, 0);
+    return "Daily stats + PT day reset OK";
 });
 
 let passed = 0;

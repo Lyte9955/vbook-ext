@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v43");
+        lines.push("Phiên bản extension: v44");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -138,6 +138,22 @@ function execute() {
                 if (qtPendingCnt > 0) lines.push("Từ mới đang chờ xuất hiện lại trước khi ghi QT: " + qtPendingCnt);
             }
         } catch (eBook) {}
+
+        if (typeof llmLoadDailyUsage === "function") {
+            var daily = llmLoadDailyUsage(now);
+            var usageParts = [];
+            for (var um in daily.models) {
+                if (!daily.models.hasOwnProperty(um)) continue;
+                var u = daily.models[um];
+                usageParts.push(um + ": " + Number(u.ok || 0) + " OK" + (Number(u.err || 0) > 0 ? ("/" + Number(u.err) + " lỗi") : ""));
+            }
+            if (daily.deepseek && (Number(daily.deepseek.ok || 0) > 0 || Number(daily.deepseek.err || 0) > 0)) {
+                usageParts.push("DeepSeek: " + Number(daily.deepseek.ok || 0) + " OK" + (Number(daily.deepseek.err || 0) > 0 ? ("/" + Number(daily.deepseek.err) + " lỗi") : ""));
+            }
+            if (usageParts.length > 0) {
+                lines.push("Thống kê hôm nay (" + daily.day + " PT): " + usageParts.join(" | "));
+            }
+        }
 
         if (typeof llmLoadRecentErrors === "function") {
             var recentErrors = llmLoadRecentErrors();
