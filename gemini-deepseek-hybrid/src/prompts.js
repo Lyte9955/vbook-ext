@@ -11,6 +11,9 @@ function translationConfigGeneration() {
 }
 
 function translationConfigKey(key) {
+    if (key === "api_key_lines" || key === "deepseek_api_key_lines" || key === "api_key" || key === "deepseek_api_key") {
+        return key;
+    }
     var generation = translationConfigGeneration();
     return generation > 0 ? "g" + generation + "_" + key : key;
 }

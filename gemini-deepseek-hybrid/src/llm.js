@@ -13,7 +13,7 @@ var DS_COOLDOWN_AUTH_MS = 6 * 3600000;
 
 var LLM_STATE_KEY = "gemini_ft_state_v2";
 var LLM_ERROR_LOG_KEY = "gemini_recent_errors_v1";
-var LLM_MAX_ERROR_LOG = 5;
+var LLM_MAX_ERROR_LOG = 15;
 var LLM_CONTEXT_BRIDGE_PREFIX = "gemini_ctx_bridge_v1_";
 var LLM_STORY_STATE_PREFIX = "gemini_story_state_v1_";
 var LLM_DS_SYNC_COUNT_PREFIX = "gemini_ds_sync_cnt_v1_";
@@ -126,7 +126,7 @@ function llmAddGeminiConfig(config) {
     };
     config[translationConfigKey("free_tier_eco_mode")] = {
         title: "1.4. Chế độ Tiết kiệm Free Tier (Eco Mode)",
-        subtitle: "Giữ mức 1 request Gemini/chương; khi có DeepSeek key, việc nhớ ngữ cảnh và sửa chữ Hán sót do DeepSeek gánh",
+        subtitle: "Giảm lượt gọi phụ: khi sót 1-7 chữ Hán tự sửa nhanh bằng QT offline (0 token), chỉ gọi AI khi sót >= 8 chữ",
         "default": "true",
         mode: "toggle"
     };
@@ -149,21 +149,21 @@ function llmAddGeminiConfig(config) {
 function llmAddDeepSeekConfig(config) {
     config[translationConfigKey("enable_deepseek")] = {
         title: "2.0. Bật sử dụng DeepSeek (Công tắc tổng)",
-        subtitle: "BẬT: dùng DeepSeek nhớ ngữ cảnh, sửa chữ Hán sót, cứu hộ & phân tích nhân vật. TẮT: chạy thuần Gemini (không gọi DeepSeek, vẫn giữ nguyên key ở mục 2.1)",
+        subtitle: "BẬT: cho phép gọi DeepSeek (mặc định chỉ cứu hộ khi Gemini lỗi/chặn; bật thêm 2.2 nếu muốn DeepSeek nhớ ngữ cảnh). TẮT: chạy thuần Gemini",
         "default": "true",
         mode: "toggle"
     };
-    var migratedDsKeys = llmParseApiKeys(llmReadConfig("deepseek_api_key", "")).join("\n");
+    var migratedDsKeys = llmReadDeepSeekKeys().join("\n");
     config[translationConfigKey("deepseek_api_key_lines")] = {
         title: "2.1. DeepSeek API keys (Gitapihub)",
-        subtitle: "Mỗi dòng 1 API key, chỉ dán thuần API key; dùng để nhớ mạch truyện, học tên riêng, sửa chữ Hán sót và cứu hộ",
+        subtitle: "Mỗi dòng 1 API key, chỉ dán thuần API key; tự tạm ngắt 6 giờ nếu hết số dư (HTTP 402)",
         "default": migratedDsKeys,
         mode: "input",
         format: "text"
     };
     config[translationConfigKey("deepseek_context_engine")] = {
         title: "2.2. DeepSeek nhớ mạch truyện & học tên riêng",
-        subtitle: "TẮT (Mặc định v38 — tiết kiệm ~95% token DeepSeek): dùng Gemini Flash-Lite (60 key) cập nhật mạch truyện miễn phí, dành DeepSeek chuyên cứu hộ. BẬT: dùng DeepSeek cập nhật mạch truyện & học tên riêng (tự chuyển về Gemini nếu DeepSeek lỗi)",
+        subtitle: "TẮT (Mặc định — tiết kiệm ~95% token DeepSeek): dùng Gemini Flash-Lite cập nhật mạch truyện miễn phí, dành DeepSeek chuyên cứu hộ. BẬT: dùng DeepSeek cập nhật mạch truyện (tự chuyển về Gemini nếu lỗi)",
         "default": "false",
         mode: "toggle"
     };
@@ -213,7 +213,7 @@ function llmAddDeepSeekConfig(config) {
 function llmAddContextBridgeConfig(config) {
     config[translationConfigKey("use_context_bridge")] = {
         title: "3.3. Cầu nối ngữ cảnh giữa các chương",
-        subtitle: "Gửi kèm trạng thái mạch truyện (DeepSeek) + 2-3 đoạn cuối chương trước để giữ xưng hô xuyên suốt khi đổi key Gemini",
+        subtitle: "Gửi kèm tóm tắt mạch truyện + 2-3 đoạn cuối chương trước để giữ xưng hô và mạch văn liền lạc giữa các chương",
         "default": "true",
         mode: "toggle"
     };
@@ -247,16 +247,33 @@ function llmParseApiKeys(raw) {
     return keys;
 }
 
+function llmReadPersistedKeyRaw(baseKey) {
+    try {
+        var direct = localConfig.getItem(baseKey);
+        if (direct !== null && direct !== undefined && String(direct).trim()) {
+            return String(direct).trim();
+        }
+        var gen = typeof translationConfigGeneration === "function" ? translationConfigGeneration() : 0;
+        for (var g = gen; g >= 1; g--) {
+            var legacy = localConfig.getItem("g" + g + "_" + baseKey);
+            if (legacy !== null && legacy !== undefined && String(legacy).trim()) {
+                return String(legacy).trim();
+            }
+        }
+    } catch (e) {}
+    return "";
+}
+
 function llmReadGeminiKeys() {
-    var rawNew = llmReadConfig("api_key_lines", "");
+    var rawNew = llmReadPersistedKeyRaw("api_key_lines");
     if (rawNew) return llmParseApiKeys(rawNew);
-    return llmParseApiKeys(llmReadConfig("api_key", ""));
+    return llmParseApiKeys(llmReadPersistedKeyRaw("api_key"));
 }
 
 function llmReadDeepSeekKeys() {
-    var rawNew = llmReadConfig("deepseek_api_key_lines", "");
+    var rawNew = llmReadPersistedKeyRaw("deepseek_api_key_lines");
     if (rawNew) return llmParseApiKeys(rawNew);
-    return llmParseApiKeys(llmReadConfig("deepseek_api_key", ""));
+    return llmParseApiKeys(llmReadPersistedKeyRaw("deepseek_api_key"));
 }
 
 function llmHasDeepSeek() {
@@ -732,12 +749,13 @@ function llmPacificDayKey(now) {
 
 function llmLoadDailyUsage(now) {
     var today = llmPacificDayKey(now);
-    var empty = { day: today, models: {}, deepseek: { ok: 0, err: 0 } };
+    var empty = { day: today, models: {}, deepseek: { ok: 0, err: 0 }, events: {} };
     try {
         var parsed = JSON.parse(String(localStorage.getItem(LLM_DAILY_USAGE_KEY) || "{}"));
         if (!parsed || parsed.day !== today) return empty;
         if (!parsed.models || typeof parsed.models !== "object") parsed.models = {};
         if (!parsed.deepseek || typeof parsed.deepseek !== "object") parsed.deepseek = { ok: 0, err: 0 };
+        if (!parsed.events || typeof parsed.events !== "object") parsed.events = {};
         return parsed;
     } catch (e) {
         return empty;
@@ -965,6 +983,13 @@ function llmRecordError(stage, detail) {
             list = list.slice(list.length - LLM_MAX_ERROR_LOG);
         }
         localStorage.setItem(LLM_ERROR_LOG_KEY, JSON.stringify(list));
+        var st = String(stage || "");
+        if (st === "RESCUE" || st === "PRONOUN_FIX") {
+            var usage = llmLoadDailyUsage();
+            if (!usage.events) usage.events = {};
+            usage.events[st] = Number(usage.events[st] || 0) + 1;
+            localStorage.setItem(LLM_DAILY_USAGE_KEY, JSON.stringify(usage));
+        }
     } catch (e) {}
 }
 

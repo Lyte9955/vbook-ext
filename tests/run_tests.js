@@ -659,6 +659,114 @@ test("21. v45: Memory learning works with 3.3=OFF and keeps interval=3 cadence u
     return "No deadlock + cadence preserved OK";
 });
 
+// 22. v46: reset-defaults preserves API keys & llmReadGeminiKeys recovers legacy g1_ keys
+test("22. v46: reset-defaults preserves API keys and recovers legacy g1_ keys", () => {
+    const cfg = { api_key_lines: "AIza_keep_1", deepseek_api_key_lines: "sk_keep_1", g1_api_key_lines: "AIza_legacy" };
+    const store = {};
+    const ctx = loadSandbox(cfg, store, null, {
+        localDatabase: { count: () => 0, list: () => [], get: () => null, upsertAll: () => 15, clear: () => true }
+    });
+    ctx.load("reset-defaults.js");
+    const res = ctx.execute();
+    assert.strictEqual(res.ok, true);
+    assert.deepStrictEqual(Array.from(ctx.llmReadGeminiKeys()), ["AIza_keep_1"]);
+    assert.deepStrictEqual(Array.from(ctx.llmReadDeepSeekKeys()), ["sk_keep_1"]);
+
+    // Legacy recovery when direct key is absent but generation >= 1 has g1_api_key_lines
+    const ctxLegacy = loadSandbox({ g1_api_key_lines: "AIza_legacy_1\nAIza_legacy_2" }, { translation_config_generation: "1" });
+    ctxLegacy.load("prompts.js");
+    ctxLegacy.load("llm.js");
+    assert.deepStrictEqual(Array.from(ctxLegacy.llmReadGeminiKeys()), ["AIza_legacy_1", "AIza_legacy_2"]);
+    return "API keys preserved + legacy recovery OK";
+});
+
+// 23. v46: analyze-memory respects qt_sync_min_hits=2 via shared pending queue
+test("23. v46: analyze-memory queues 1-chapter entity and writes 2-chapter entity to QT", () => {
+    const addedNames = [];
+    const store = {};
+    const mockBook = {
+        getInfo: () => ({ id: "book_test", lastReadChapterIndex: 1 }),
+        getNames: () => ({}),
+        getQtNames: () => ({}),
+        getQtVietPhrases: () => ({}),
+        addQtName: (w, t) => { addedNames.push([w, t]); },
+        addQtVietPhrase: () => {}
+    };
+    const ctx = loadSandbox({ sync_memory_to_qt: "true", qt_sync_min_hits: "2" }, store, null, { localBook: mockBook });
+    ctx.load("analyze-memory.js");
+    const memory = { "林御": { target: "Lâm Ngự", kind: "character", chapters: [1], aliases: [], relationships: [] } };
+    ctx.analysisMergeEntities("book_test", memory, [
+        { source: "林御", target: "Lâm Ngự", kind: "character" },
+        { source: "黎念", target: "Lê Niệm", kind: "character" }
+    ], "林御 và 黎念 nói chuyện.", 2, true, false, "vi");
+    assert.deepStrictEqual(addedNames, [["林御", "Lâm Ngự"]]);
+    assert.ok(store.gemini_qt_pending_v1_book_test.includes("黎念"));
+    return "analyze-memory pending gate OK";
+});
+
+// 24. v46: Tiered 1-7 Han QT repair + *italic*/◇◆◇ strip + benign pronouns (bề tôi, mày kiếm, cậu ấm)
+test("24. v46: Tiered offline QT repair + *italic*/◇◆◇ strip + benign pronouns", () => {
+    let llmCalls = 0;
+    const ctx = loadSandbox(
+        { api_key_lines: "AIza1", enable_deepseek: "false", use_context_bridge: "false", free_tier_eco_mode: "true" },
+        {},
+        () => {
+            llmCalls++;
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: { parts: [{ text: "*Hắn nhíu mày*, bề tôi và cậu ấm nhìn đôi mày kiếm của 黎念.\n◇◆◇\n......\nHắn nói: s*x và **." }] }
+                    }]
+                })
+            };
+        },
+        { Qt: { translate: (s) => ({ translateText: s === "黎念" ? "Lê Niệm" : "" }) } }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("他皱眉看着黎念。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(llmCalls, 1); // 1-7 Han repaired offline without extra LLM call; 0 pronoun retry
+    assert.ok(res.data.includes("Hắn nhíu mày, bề tôi và cậu ấm nhìn đôi mày kiếm của Lê Niệm."));
+    assert.ok(!res.data.includes("◇◆◇"));
+    assert.ok(res.data.includes("\n...\n"));
+    assert.ok(res.data.includes("**"));
+    return "Offline 1-7 Han repair + TTS clean + 0 false pronoun retry";
+});
+
+// 25. v46: Bigram Echo-Guard catches shifted QT echo + status-check warns on 0 keys
+test("25. v46: Bigram Echo-Guard catches shifted draft & status-check 0-key warning", () => {
+    const qtDraft = "Lâm Ngự đẩy cửa bước vào đại sảnh mờ tối, nhìn quanh một vòng rồi chậm rãi đi tới trước bức tranh sơn dầu treo trên tường. Hắn nhíu mày quan sát thật lâu, trong lòng thầm cảnh giác, sau đó mới quay đầu nói với đồng đội phía sau rằng nơi này không đơn giản.";
+    const shiftedEcho = "Chương một: " + qtDraft;
+    const polished = "Lâm Ngự mở cửa bước vào đại sảnh tối om. Hắn đảo mắt quan sát bức tranh sơn dầu treo trên tường.";
+    let calls = 0;
+    const ctx = loadSandbox(
+        { api_key_lines: "AIza1", enable_deepseek: "false", qt_polish_mode: "true", use_context_bridge: "false", free_tier_model_cascade: "false" },
+        {},
+        () => {
+            calls++;
+            const out = calls === 1 ? shiftedEcho : polished;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: out }] } }] }) };
+        },
+        { Qt: { translate: () => ({ translateText: qtDraft }) } }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("林御推开门走进昏暗的大厅。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(calls, 2);
+    assert.strictEqual(res.data, polished);
+
+    const ctxZero = loadSandbox({}, {});
+    ctxZero.load("status-check.js");
+    const st = ctxZero.execute();
+    assert.strictEqual(st.ok, true);
+    assert.ok(st.data.includes("Chưa nhập Gemini API key"));
+    assert.ok(!st.data.includes("0/0 key Gemini đều SẴN SÀNG"));
+    return "Bigram Echo-Guard + 0-key warning OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

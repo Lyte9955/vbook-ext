@@ -76,7 +76,8 @@ function execute() {
                 block,
                 chapter.position,
                 translationIsChineseSource(block, languages.from),
-                translationWritesHan(languages.to)
+                translationWritesHan(languages.to),
+                languages.to
             );
             analyzedBlocks++;
         }
@@ -360,19 +361,31 @@ function analysisBuildMemoryContext(memory, text) {
     return lines.join("\n");
 }
 
-function analysisSyncToQt(items, chinese, chineseTarget, bookId) {
-    if (!chinese || chineseTarget) return;
+function analysisSyncToQt(items, chinese, isViTarget, bookId) {
+    if (!chinese || !isViTarget) return;
     if (analysisReadConfig("sync_memory_to_qt", "true") !== "true") return;
     if (!Array.isArray(items) || items.length === 0) return;
     var canAddName = typeof localBook !== "undefined" && localBook && typeof localBook.addQtName === "function";
     var canAddVp = typeof localBook !== "undefined" && localBook && typeof localBook.addQtVietPhrase === "function";
     if (!canAddName && !canAddVp) return;
 
+    var minHits = analysisReadInteger("qt_sync_min_hits", 2, 1, 5);
     var allowTermSync = analysisReadConfig("sync_term_to_qt", "false") === "true";
     var qtNames = {};
     var qtVp = {};
     try { qtNames = localBook.getQtNames() || {}; } catch (eN) {}
     try { qtVp = localBook.getQtVietPhrases() || {}; } catch (eV) {}
+
+    var pending = null;
+    var pendingChanged = false;
+    if (minHits > 1 && bookId && typeof LLM_QT_PENDING_PREFIX !== "undefined") {
+        try {
+            var rawPend = JSON.parse(String(localStorage.getItem(LLM_QT_PENDING_PREFIX + String(bookId)) || "{}"));
+            pending = (rawPend && typeof rawPend === "object" && !Array.isArray(rawPend)) ? rawPend : {};
+        } catch (eP) {
+            pending = {};
+        }
+    }
 
     for (var i = 0; i < items.length; i++) {
         var it = items[i];
@@ -382,6 +395,7 @@ function analysisSyncToQt(items, chinese, chineseTarget, bookId) {
         var kind = String(it.kind || "term");
         if (src.length < 2 || src.length > 20 || tgt.length < 2 || tgt.length > 60) continue;
         if (analysisContainsChinese(tgt)) continue;
+        if (qtNames[src] || qtVp[src]) continue;
         var isNameKind = (kind === "character" || kind === "place" || kind === "organization");
         if (!isNameKind && (!allowTermSync || src.length < 3)) continue;
         try {
@@ -393,19 +407,46 @@ function analysisSyncToQt(items, chinese, chineseTarget, bookId) {
             }
         } catch (eQt) {}
 
-        if (kind === "character" || kind === "place" || kind === "organization") {
-            if (canAddName && !qtNames[src]) {
-                try { localBook.addQtName(src, tgt); qtNames[src] = tgt; llmQtAppendSyncLog(bookId, src, tgt); } catch (e1) {}
+        var hits = Math.max(1, Number(it.chaptersCount || 1));
+        if (pending && pending[src]) {
+            hits = Math.max(hits, Number(pending[src].n || 1) + 1);
+        }
+        if (!pending || hits >= minHits) {
+            if (isNameKind) {
+                if (canAddName && !qtNames[src]) {
+                    try { localBook.addQtName(src, tgt); qtNames[src] = tgt; llmQtAppendSyncLog(bookId, src, tgt); } catch (e1) {}
+                }
+            } else {
+                if (canAddVp && !qtVp[src] && !qtNames[src]) {
+                    try { localBook.addQtVietPhrase(src, tgt); qtVp[src] = tgt; llmQtAppendSyncLog(bookId, src, tgt); } catch (e2) {}
+                }
+            }
+            if (pending && pending[src]) {
+                delete pending[src];
+                pendingChanged = true;
             }
         } else {
-            if (canAddVp && !qtVp[src] && !qtNames[src]) {
-                try { localBook.addQtVietPhrase(src, tgt); qtVp[src] = tgt; llmQtAppendSyncLog(bookId, src, tgt); } catch (e2) {}
-            }
+            pending[src] = { t: tgt, k: kind, n: hits };
+            pendingChanged = true;
         }
+    }
+    if (pending && pendingChanged) {
+        try {
+            var pKeys = [];
+            for (var pk in pending) {
+                if (pending.hasOwnProperty(pk)) pKeys.push(pk);
+            }
+            if (pKeys.length > 200) {
+                var pTrim = {};
+                for (var pi = pKeys.length - 200; pi < pKeys.length; pi++) pTrim[pKeys[pi]] = pending[pKeys[pi]];
+                pending = pTrim;
+            }
+            localStorage.setItem(LLM_QT_PENDING_PREFIX + String(bookId), JSON.stringify(pending));
+        } catch (eSaveP) {}
     }
 }
 
-function analysisMergeEntities(bookId, memory, entities, text, position, chinese, chineseTarget) {
+function analysisMergeEntities(bookId, memory, entities, text, position, chinese, chineseTarget, targetLang) {
     if (!Array.isArray(entities) || entities.length === 0) return 0;
     var records = [];
     var qtSyncItems = [];
@@ -441,7 +482,7 @@ function analysisMergeEntities(bookId, memory, entities, text, position, chinese
 
         memory[canonical] = merged;
         records.push({ key: canonical, value: JSON.stringify(merged) });
-        qtSyncItems.push({ source: canonical, target: merged.target, kind: merged.kind });
+        qtSyncItems.push({ source: canonical, target: merged.target, kind: merged.kind, chaptersCount: merged.chapters.length });
         touched[canonical] = true;
     }
 
@@ -452,7 +493,8 @@ function analysisMergeEntities(bookId, memory, entities, text, position, chinese
     } catch (e) {
         upserted = 0;
     }
-    analysisSyncToQt(qtSyncItems, chinese, chineseTarget, bookId);
+    var isViTarget = !chineseTarget && String(targetLang || "vi") === "vi";
+    analysisSyncToQt(qtSyncItems, chinese, isViTarget, bookId);
     return upserted;
 }
 

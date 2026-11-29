@@ -3,7 +3,7 @@ load('llm.js');
 
 function execute() {
     var config = {};
-    var migratedGeminiKeys = llmParseApiKeys(llmReadConfig("api_key", "")).join("\n");
+    var migratedGeminiKeys = llmReadGeminiKeys().join("\n");
 
     // === NHÓM 1: GOOGLE GEMINI (DỊCH CHÍNH) ===
     config[translationConfigKey("api_key_lines")] = {
@@ -38,7 +38,7 @@ function execute() {
     llmAddContextBridgeConfig(config);
     config[translationConfigKey("retry_untranslated_chinese")] = {
         title: "3.4. Tự sửa chữ Hán còn sót",
-        subtitle: "Nếu bật mục 2.2 và có DeepSeek sẽ dùng DeepSeek (tự chuyển về Gemini nếu lỗi); nếu tắt mục 2.2 dùng Gemini Flash-Lite (khi bật Eco Mode chỉ sửa khi sót >= 8 chữ)",
+        subtitle: "Sót >= 8 chữ Hán dùng AI sửa theo ngữ cảnh; sót 1-7 chữ Hán tự vá nhanh bằng QT offline (0 token) để TTS đọc mượt",
         "default": "true",
         mode: "toggle"
     };
@@ -70,7 +70,7 @@ function execute() {
     };
     config[translationConfigKey("sync_memory_to_qt")] = {
         title: "4.2b. Đồng bộ từ mới sang từ điển QuickTranslator",
-        subtitle: "BẬT (Mặc định): tự ghi tên riêng vào Names (addQtName) và thuật ngữ vào VietPhrase (addQtVietPhrase) của vBook khi AI học từ mới hoặc phân tích nhân vật (không ghi đè từ đã có)",
+        subtitle: "BẬT (Mặc định): tự ghi Tên riêng mới vào Names của QuickTranslator sau khi xuất hiện đủ số chương ở mục 4.2c (bật thêm 4.2d nếu muốn ghi cả thuật ngữ vào VietPhrase; không ghi đè từ đã có)",
         "default": "true",
         mode: "toggle"
     };

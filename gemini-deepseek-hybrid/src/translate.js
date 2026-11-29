@@ -203,7 +203,7 @@ function execute(text, from, to, source, model, style) {
         );
     }
 
-    // 3. Sửa sót chữ Hán (luôn truyền glossary nếu đang bật bộ nhớ dịch, kể cả khi bật Eco Mode)
+    // 3. Sửa sót chữ Hán (>= 8 chữ dùng AI; 1-7 chữ còn lại tự vá nhanh bằng QT offline 0 token)
     var elapsedAfterMain = new Date().getTime() - chapterStartMs;
     var leftForRepair = CHAPTER_HARD_BUDGET_MS - elapsedAfterMain;
     if (shouldRepairChinese(finalText, text, from, to) && leftForRepair >= 12000) {
@@ -213,6 +213,10 @@ function execute(text, from, to, source, model, style) {
             finalText = repairRemainingChinese(model, apiKeys, finalText, to, memoryContext.enabled ? memoryContext.prompt : "", maxOutputTokens, bookId, repairTimeout);
             finalText = sanitizeTranslationOutput(finalText, text, to);
         }
+    }
+    if (readBoolean("retry_untranslated_chinese", true) && !translationWritesHan(to) && isChineseSource(text, from) && countChinese(finalText) > 0) {
+        finalText = repairSmallChineseWithQt(finalText, to);
+        finalText = sanitizeTranslationOutput(finalText, text, to);
     }
 
     if (source === "chapterContent" && bookId && to === "vi" && isChineseSource(text, from)) {
@@ -685,10 +689,14 @@ function sanitizeTranslationOutput(text, original, to) {
     out = out.replace(/^\s*<(?:output|translation|result|response|qt_draft)[^>]*>\s*/i, "");
     out = out.replace(/\s*<\/(?:output|translation|result|response|qt_draft)>\s*$/i, "");
     out = out.replace(/<\/?qt_draft[^>]*>/gi, "");
-    // Xử lý ***in đậm + nghiêng*** -> giữ lại *in nghiêng* đơn
-    out = out.replace(/\*\*\*([^\r\n*]+?)\*\*\*/g, "*$1*");
+    // Xử lý ***in đậm + nghiêng*** -> bỏ dấu sao cho sạch TTS
+    out = out.replace(/\*\*\*([^\r\n*]+?)\*\*\*/g, "$1");
     // Bỏ dấu sao kép **...** nhưng giữ nguyên ký hiệu che từ ** rời rạc trong thoại
     out = out.replace(/\*\*(\S(?:(?!\*\*)[^\r\n])*?\S|\S)\*\*/g, "$1");
+    // Bỏ *in nghiêng* đơn nếu nguyên tác không dùng dấu * (tránh làm hỏng che từ s*x hoặc **)
+    if (String(original || "").indexOf("*") < 0) {
+        out = out.replace(/(^|[\s“"‘'(\[\u3010,;:.!?—\-])\*([^\s*](?:[^\r\n*]*?[^\s*])?)\*(?=$|[\s”"’')\]\u3011.,;:!?—\-])/g, "$1$2");
+    }
     // Bỏ tiêu đề Markdown (# ) ở đầu dòng nếu nguyên tác không dùng #
     if (String(original || "").indexOf("# ") < 0) {
         out = out.replace(/(^|\n)#{1,6}[ \t]+/g, "$1");
@@ -713,8 +721,8 @@ function sanitizeTranslationOutput(text, original, to) {
 
         var L = "A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF";
         out = out.replace(new RegExp("\\u3002([" + L + "\\u201C\\(\\[\\u3010])", "g"), ". $1");
-        // Dọn dòng phân cảnh trang trí (———, ===, ~~~) đứng trơ trọi để TTS không đọc "gạch ngang"
-        out = out.replace(/(^|\n)[ \t]*[\u2014\u2500=~\-]{3,}[ \t]*(?=\n|$)/g, "$1");
+        // Dọn dòng phân cảnh trang trí (———, ===, ~~~, ···, ◆◇◆, ★★★) đứng trơ trọi; giữ nguyên dòng ...... im lặng
+        out = out.replace(/(^|\n)[ \t]*[\u2014\u2500=~\-\u00B7\u2022\u25C6\u25C7\u2605\u2606\u203B\uFF0A]{3,}[ \t]*(?=\n|$)/g, "$1");
         out = out
             .replace(/\u2026{2,}|\u2026/g, "...")
             .replace(/\.{4,}/g, "...")
@@ -968,6 +976,34 @@ function shouldRepairChinese(translated, original, from, to) {
     var minThreshold = (!useDsRepair && readBoolean("free_tier_eco_mode", true)) ? 8 : 1;
     if (count < minThreshold) return false;
     return true;
+}
+
+function repairSmallChineseWithQt(draft, to) {
+    if (to !== "vi" || typeof Qt === "undefined" || !Qt || typeof Qt.translate !== "function") return draft;
+    var previous = String(draft || "");
+    var matches = previous.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) || [];
+    if (matches.length === 0) return previous;
+    var seen = {};
+    var frags = [];
+    for (var i = 0; i < matches.length && frags.length < MAX_CHINESE_REPAIR_FRAGMENTS; i++) {
+        var f = String(matches[i] || "");
+        if (!f || seen[f]) continue;
+        seen[f] = true;
+        frags.push(f);
+    }
+    frags.sort(function (a, b) { return b.length - a.length; });
+    var repaired = previous;
+    for (var j = 0; j < frags.length; j++) {
+        var frag = frags[j];
+        try {
+            var res = Qt.translate(frag, "vi", { source: "chapterContent", first_capitalize: false });
+            var rep = res && res.translateText ? String(res.translateText).trim() : "";
+            if (rep && countChinese(rep) === 0) {
+                repaired = replaceChineseFragment(repaired, frag, rep);
+            }
+        } catch (e) {}
+    }
+    return repaired;
 }
 
 function repairRemainingChinese(model, apiKeys, draft, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs) {
@@ -1434,8 +1470,8 @@ function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock) {
 function countForbiddenVietnamesePronouns(text) {
     var value = String(text || "");
     if (!value) return 0;
-    // Loại bỏ các cụm danh/động từ phổ biến chứa "mày" / "tôi" (nhíu mày, chân mày, mặt mày, tôi luyện...)
-    var benignRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:(?:nhíu|cau|nhướng|giãn|chân|lông|đầu|mặt)\s+mày|mày\s+(?:ngài|liễu)|tôi\s+(?:luyện|thép)|vôi\s+tôi)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    // Loại bỏ các cụm danh/động từ phổ biến chứa "mày" / "tôi" / "cậu" (nhíu mày, bề tôi, mày kiếm, cậu ấm...)
+    var benignRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:(?:bề|bầy)\s+tôi|tôi\s+(?:luyện|thép|trung|tớ|đòi)|vôi\s+tôi|(?:nhíu|cau|nhướng|giãn|chân|lông|đầu|mặt|đôi|nét|hàng|cặp)\s+mày|mày\s+(?:ngài|liễu|kiếm|rậm|thanh)|cậu\s+(?:ấm|mợ)|ông\s+cậu)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
     var cleaned = value.replace(benignRe, " ");
     var re = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+mình|tụi\s+mình|bọn\s+tôi|các\s+bạn|bọn\s+em|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
     var matches = cleaned.match(re);
@@ -1450,11 +1486,14 @@ function isUneditedQtEcho(output, qtDraft) {
     var qtWords = translationCompareWords(qtClean);
     if (qtWords.length < 40) return false;
     var outWords = translationCompareWords(outClean);
-    if (Math.abs(outWords.length - qtWords.length) > qtWords.length * 0.1) return false;
-    var samePos = 0;
-    var limit = Math.min(qtWords.length, outWords.length);
-    for (var i = 0; i < limit; i++) {
-        if (qtWords[i] === outWords[i]) samePos++;
+    if (outWords.length < 2 || Math.abs(outWords.length - qtWords.length) > qtWords.length * 0.15) return false;
+    var qtBigrams = {};
+    for (var i = 0; i < qtWords.length - 1; i++) {
+        qtBigrams[qtWords[i] + " " + qtWords[i + 1]] = true;
     }
-    return (samePos / limit) >= 0.92;
+    var sameBigrams = 0;
+    for (var j = 0; j < outWords.length - 1; j++) {
+        if (qtBigrams[outWords[j] + " " + outWords[j + 1]]) sameBigrams++;
+    }
+    return (sameBigrams / (outWords.length - 1)) >= 0.85;
 }

@@ -20,9 +20,10 @@ function execute() {
             var stLen = 0;
             try { stLen = String(localStorage.getItem(LLM_STORY_STATE_PREFIX + bid) || "").trim().length; } catch (eS) {}
 
+            var dsCtxOn = dsOn && llmReadBoolConfig("deepseek_context_engine", false);
             actions.analyze_translation_memory = {
                 name: "2. Phân tích tên nhân vật và quan hệ",
-                description: (dsOn ? "[Động cơ: DeepSeek]" : "[Đang chạy thuần Gemini — tốn RPD]") +
+                description: (dsCtxOn ? "[Động cơ: DeepSeek]" : "[Động cơ: Gemini Flash-Lite]") +
                     " Đọc từ chương #" + pos + " trở đi để cập nhật bộ nhớ dịch",
                 script: "analyze-memory.js"
             };
@@ -46,7 +47,7 @@ function execute() {
     };
     actions.restore_defaults = {
         name: "6. Khôi phục toàn bộ cài đặt gốc",
-        description: "Đặt lại toàn bộ cấu hình (gồm API key, prompt riêng từng truyện, token Baidu) và prompt mặc định (không xóa bộ nhớ dịch đã lưu)",
+        description: "Đặt lại tham số cấu hình và prompt mặc định (GIỮ NGUYÊN danh sách API key và bộ nhớ dịch đã lưu)",
         script: "reset-defaults.js"
     };
     return Response.success(actions);

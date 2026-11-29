@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v45");
+        lines.push("Phiên bản extension: v46");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -79,7 +79,11 @@ function execute() {
                 " | RPD: " + c.rpd + " | RPM: " + c.rpm + " | 503/504: " + c.server +
                 (c.other > 0 ? (" | Khác: " + c.other) : ""));
         }
-        if (!hasCooling) lines.push("- Toàn bộ " + aliveKeys + "/" + gemKeys.length + " key Gemini đều SẴN SÀNG.");
+        if (gemKeys.length === 0) {
+            lines.push("⚠️ Chưa nhập Gemini API key (vào Cài đặt → mục 1.1 để dán ít nhất 1 key).");
+        } else if (!hasCooling) {
+            lines.push("- Toàn bộ " + aliveKeys + "/" + gemKeys.length + " key Gemini đều SẴN SÀNG.");
+        }
 
         if (state.modelOverload) {
             var ovList = [];
@@ -150,6 +154,10 @@ function execute() {
             if (daily.deepseek && (Number(daily.deepseek.ok || 0) > 0 || Number(daily.deepseek.err || 0) > 0)) {
                 usageParts.push("DeepSeek: " + Number(daily.deepseek.ok || 0) + " OK" + (Number(daily.deepseek.err || 0) > 0 ? ("/" + Number(daily.deepseek.err) + " lỗi") : ""));
             }
+            if (daily.events) {
+                if (Number(daily.events.RESCUE || 0) > 0) usageParts.push("Cứu hộ: " + Number(daily.events.RESCUE));
+                if (Number(daily.events.PRONOUN_FIX || 0) > 0) usageParts.push("Sửa đại từ: " + Number(daily.events.PRONOUN_FIX));
+            }
             if (usageParts.length > 0) {
                 lines.push("Thống kê hôm nay (" + daily.day + " PT): " + usageParts.join(" | "));
             }
@@ -158,8 +166,9 @@ function execute() {
         if (typeof llmLoadRecentErrors === "function") {
             var recentErrors = llmLoadRecentErrors();
             if (recentErrors.length > 0) {
-                lines.push("Nhật ký " + recentErrors.length + " lỗi/cứu hộ gần nhất:");
-                for (var eIdx = recentErrors.length - 1; eIdx >= 0; eIdx--) {
+                var showCount = Math.min(recentErrors.length, 10);
+                lines.push("Nhật ký " + showCount + "/" + recentErrors.length + " lỗi/cứu hộ gần nhất:");
+                for (var eIdx = recentErrors.length - 1; eIdx >= recentErrors.length - showCount; eIdx--) {
                     var rec = recentErrors[eIdx];
                     var ageSec = Math.max(0, Math.floor((now - Number(rec.at || now)) / 1000));
                     var ageText = ageSec < 60

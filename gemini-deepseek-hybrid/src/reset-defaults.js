@@ -26,7 +26,7 @@ function execute() {
         translationNextConfigGeneration();
         if (typeof llmResetKeyState === "function") llmResetKeyState(true);
         try { localStorage.removeItem("baidu_acs_token"); localStorage.removeItem("baidu_browser_fail_until"); } catch (eBd) {}
-        return Response.success("Đã khôi phục toàn bộ cấu hình, trạng thái xoay vòng API key và prompt về mặc định. Hãy mở lại trang cài đặt extension.");
+        return Response.success("Đã khôi phục cấu hình và prompt về mặc định (vẫn giữ nguyên danh sách API key và bộ nhớ dịch). Hãy mở lại trang cài đặt extension.");
     } catch (e) {
         return Response.error("Không thể khôi phục cài đặt gốc: " + String(e));
     }
