@@ -1,7 +1,7 @@
 # Dự án vBook Extension: Gemini + DeepSeek Hybrid
 
 ## 1. Tổng quan & Trạng thái hiện tại
-- **Phiên bản hiện tại**: `v46` (25/25 test PASS).
+- **Phiên bản hiện tại**: `v47` (31/31 test PASS).
 - **Kho GitHub kệ vBook**: `Lyte9955/vbook-ext` (nhánh `main`).
 - **Link kệ trên vBook**: `https://raw.githubusercontent.com/Lyte9955/vbook-ext/main/plugin.json`
 - **App mục tiêu**: vBook Android `1.2.9` (APK tham khảo ở `tools/`, đã bị `.gitignore`).

@@ -125,7 +125,7 @@ function baiduGetAcsToken(forceRefresh) {
     }
     var now = new Date().getTime();
     try {
-        var failUntil = Number(localStorage.getItem(BAIDU_BROWSER_FAIL_KEY) || 0);
+        var failUntil = Number(String(localStorage.getItem(BAIDU_BROWSER_FAIL_KEY) || "0"));
         if (failUntil > now) return "";
     } catch (eCool) {}
 

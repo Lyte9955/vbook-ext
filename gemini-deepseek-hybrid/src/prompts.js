@@ -5,7 +5,7 @@ var TRANSLATION_CONFIG_GENERATION_KEY = "translation_config_generation";
 function translationConfigGeneration() {
     var value = 0;
     try {
-        value = parseInt(localStorage.getItem(TRANSLATION_CONFIG_GENERATION_KEY), 10);
+        value = parseInt(String(localStorage.getItem(TRANSLATION_CONFIG_GENERATION_KEY) || ""), 10);
     } catch (e) {}
     return isNaN(value) || value < 0 ? 0 : value;
 }
@@ -500,7 +500,10 @@ var TRANSLATION_LANGUAGES_PREFIX = "memory_languages_";
 function translationRememberLanguages(bookId, from, to) {
     if (!bookId || !to) return;
     try {
-        localStorage.setItem(TRANSLATION_LANGUAGES_PREFIX + bookId, JSON.stringify({ from: from || "auto", to: to }));
+        var key = TRANSLATION_LANGUAGES_PREFIX + String(bookId);
+        var nextVal = JSON.stringify({ from: from || "auto", to: to });
+        if (String(localStorage.getItem(key) || "") === nextVal) return;
+        localStorage.setItem(key, nextVal);
     } catch (e) {}
 }
 

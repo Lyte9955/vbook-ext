@@ -767,6 +767,166 @@ test("25. v46: Bigram Echo-Guard catches shifted draft & status-check 0-key warn
     return "Bigram Echo-Guard + 0-key warning OK";
 });
 
+test("26. v47: llmDeepSeekRequest respects deadlineMs and pronoun retry skips DeepSeek rescue", () => {
+    const config = {
+        api_key_lines: "gkey1",
+        deepseek_api_key_lines: "dskey1",
+        enable_deepseek: "true",
+        deepseek_rescue_fallback: "true",
+        use_context_bridge: "false",
+        use_translation_memory: "false",
+        qt_polish_mode: "false"
+    };
+    let dsCalls = 0;
+    let gemCalls = 0;
+    const ctx = loadSandbox(config, {}, (url) => {
+        if (url.includes("gitapihub")) {
+            dsCalls++;
+            return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "Bản cứu hộ" }, finish_reason: "stop" }] }) };
+        }
+        gemCalls++;
+        if (gemCalls === 1) {
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: "Tôi nói với cậu, anh ấy đã đi rồi." }] }, finishReason: "STOP" }] }) };
+        }
+        return { ok: false, status: 429, text: () => JSON.stringify({ error: { message: "Resource exhausted" } }), headers: { get: () => null } };
+    });
+    ctx.load("translate.js");
+    const res = ctx.execute("我对你说，他已经走了。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "tu-nhien");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(dsCalls, 0, "Pronoun retry must NOT call DeepSeek rescue");
+
+    const now = Date.now();
+    const expiredRes = ctx.llmDeepSeekRequest("sys", "user", { deadlineMs: now + 3000 }, 45000);
+    assert.ok(expiredRes.error.includes("hết ngân sách"), "Expired deadlineMs should short-circuit DeepSeek");
+    return "Deadline cap + 0 DS rescue on pronoun retry OK";
+});
+
+test("27. v47: 15-min TTL on rpmStreak prevents false RPD lock & limit_zero cascades after 3 hits", () => {
+    const config = {
+        api_key_lines: "k1\nk2\nk3\nk4\nk5",
+        free_tier_model_cascade: "true"
+    };
+    let fakeNow = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return ms !== undefined ? new RealDate(ms) : new RealDate(fakeNow); }
+    FakeDate.now = () => fakeNow;
+
+    const modelCalls = {};
+    const ctx = loadSandbox(config, {}, (url) => {
+        const m = url.match(/models\/([^:]+):/);
+        const model = m ? m[1] : "unknown";
+        modelCalls[model] = (modelCalls[model] || 0) + 1;
+        if (model === "gemini-3.5-flash-lite") {
+            return { ok: false, status: 429, text: () => JSON.stringify({ error: { message: "Quota exceeded limit: 0" } }), headers: { get: () => null } };
+        }
+        return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: "OK" }] }, finishReason: "STOP" }] }) };
+    }, { Date: FakeDate });
+    ctx.load("llm.js");
+
+    // 3 limit_zero hits on 3.5-flash-lite should cascade to 3.1-flash-lite instead of probing all 5 keys
+    const r = ctx.llmRequest(["k1", "k2", "k3", "k4", "k5"], ctx.llmBuildBody("gemini-3.5-flash-lite", "s", "u", {}), 30000);
+    assert.strictEqual(r.text, "OK");
+    assert.strictEqual(modelCalls["gemini-3.5-flash-lite"], 3);
+    assert.strictEqual(r.modelUsed, "gemini-3.1-flash-lite");
+
+    // Verify 15-min TTL resets old rpmStreak
+    const st = ctx.llmLoadState(fakeNow);
+    st.buckets["test_b"] = { ts: [], lastAt: fakeNow - 20 * 60000, coolUntil: 0, coolReason: "", rpmStreak: 1, rpmStreakAt: fakeNow - 20 * 60000 };
+    ctx.llmSaveState(st);
+    const reloaded = ctx.llmLoadState(fakeNow);
+    assert.strictEqual(reloaded.buckets["test_b"], undefined, "Stale rpmStreak > 15m should be pruned");
+    return "limit_zero early cascade + 15m streak TTL OK";
+});
+
+test("28. v47: Background sync splits RPD to 3.1-flash-lite, uses MINIMAL thinking, and trims lite text to 3500 chars", () => {
+    const config = {
+        api_key_lines: "k1",
+        enable_deepseek: "false",
+        use_context_bridge: "true",
+        context_sync_interval: "2",
+        deepseek_memory_interval: "4"
+    };
+    const captured = [];
+    const ctx = loadSandbox(config, {}, (url, opts) => {
+        captured.push({ url, body: JSON.parse(opts.body) });
+        return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ story_state: "Ngữ cảnh mới đủ dài hơn ba mươi ký tự để lưu." }) }] }, finishReason: "STOP" }] }) };
+    });
+    ctx.load("llm.js");
+    const longText = "A".repeat(5000) + "B".repeat(5000);
+    ctx.llmDeepSeekSyncContextAndMemory("b1", "原", longText, "Trung", "Việt", "", 20000, ["k1"], "gemini-3.5-flash-lite");
+    const r2 = ctx.llmDeepSeekSyncContextAndMemory("b1", "原", longText, "Trung", "Việt", "", 20000, ["k1"], "gemini-3.5-flash-lite");
+    assert.strictEqual(r2.mode, "skip");
+    ctx.llmDeepSeekSyncContextAndMemory("b1", "原", longText, "Trung", "Việt", "", 20000, ["k1"], "gemini-3.5-flash-lite");
+    const liteCall = captured[captured.length - 1];
+    assert.ok(liteCall.url.includes("gemini-3.1-flash-lite"), "Should split RPD to 3.1-flash-lite");
+    assert.strictEqual(liteCall.body.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    assert.ok(liteCall.body.contents[0].parts[0].text.length < 4000, "Lite payload should be <= 3500 chars + header");
+    return "RPD split + MINIMAL thinking + 3500-char lite cap OK";
+});
+
+test("29. v47: Compact TOC prompt omits pronoun lock & memory prompt caps total chars without clobbering middle DB rows", () => {
+    const config = {
+        api_key_lines: "k1",
+        translate_table_of_content: "true",
+        use_translation_memory: "true"
+    };
+    let capturedSys = "";
+    const ctx = loadSandbox(config, {}, (url, opts) => {
+        const b = JSON.parse(opts.body);
+        capturedSys = b.systemInstruction ? b.systemInstruction.parts[0].text : "";
+        return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ content: { parts: [{ text: "[L0] Chương 1: Khởi đầu" }] }, finishReason: "STOP" }] }) };
+    });
+    ctx.load("translate.js");
+    const tocRes = ctx.execute("第一章 开始", "zh", "vi", "tableOfContent", "gemini-3.5-flash-lite", "tu-nhien");
+    assert.strictEqual(tocRes.ok, true);
+    assert.ok(!capturedSys.includes("<hard_pronoun_lock>"), "TOC should omit <hard_pronoun_lock>");
+    assert.ok(capturedSys.length < 500, "TOC prompt should be compact (<500 chars)");
+
+    const fakeCtx = { enabled: true, bookId: "b1", chinese: true, to: "vi", existing: {}, included: {}, lines: [], compactPairs: [], promptChars: 0, totalRows: 0 };
+    for (let i = 0; i < 60; i++) {
+        ctx.addMemoryLine(fakeCtx, "词" + i, "Từ " + i + " " + "x".repeat(120), "term", "", "词" + i);
+    }
+    const joined = fakeCtx.lines.join("\n");
+    assert.ok(joined.length <= 3000, "Glossary lines must stay within MAX_MEMORY_PROMPT_CHARS (3000)");
+    return "Compact TOC + 3000-char memory cap OK";
+});
+
+test("30. v47: qtPromotePendingTerms lazy-loads QT dicts & extended benignRe ignores cậu bé/mày mò/tôi rèn", () => {
+    let qtDictCalls = 0;
+    const ctx = loadSandbox({ sync_memory_to_qt: "true" }, {}, null, {
+        localBook: {
+            getInfo: () => ({ id: "b1" }),
+            getQtNames: () => { qtDictCalls++; return {}; },
+            getQtVietPhrases: () => { qtDictCalls++; return {}; },
+            addQtName: () => {}
+        }
+    });
+    ctx.load("translate.js");
+    const promoted = ctx.qtPromotePendingTerms("b1", "林御看着这一切。");
+    assert.strictEqual(promoted, 0);
+    assert.strictEqual(qtDictCalls, 0, "Empty pending must not marshal QT dictionaries");
+
+    const leaks = ctx.countForbiddenVietnamesePronouns("Cậu bé kia mày mò bên lò tôi rèn, vôi tôi còn nóng.");
+    assert.strictEqual(leaks, 0, "Benign compounds should report 0 leaks");
+    return "Lazy QT promote + extended benignRe OK";
+});
+
+test("31. v47: Book LRU evicts oldest book keys beyond 40 books", () => {
+    const storage = {};
+    const ctx = loadSandbox({}, storage);
+    ctx.load("llm.js");
+    for (let i = 1; i <= 42; i++) {
+        const bid = "book_" + i;
+        storage["gemini_story_state_v1_" + bid] = "state " + i;
+        storage["memory_languages_" + bid] = "{}";
+        ctx.llmTouchBookStorage(bid);
+    }
+    assert.strictEqual(storage["gemini_story_state_v1_book_1"], undefined, "book_1 should be evicted");
+    assert.strictEqual(storage["memory_languages_book_2"], undefined, "book_2 should be evicted");
+    assert.ok(storage["gemini_story_state_v1_book_42"], "book_42 should be retained");
+    return "LRU 40-book eviction OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

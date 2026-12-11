@@ -5,14 +5,28 @@ load('llm.js');
 var TRANSLATION_MEMORY_TABLE = "translation_memory";
 var MAX_MEMORY_ROWS = 2000;
 var MAX_MEMORY_MATCHES = 80;
+var MAX_MEMORY_PROMPT_CHARS = 3000;
+var MAX_MEMORY_LINE_CHARS = 140;
 var MAX_LEARNED_ITEMS = 20;
 var MAX_CHINESE_REPAIR_FRAGMENTS = 40;
-var CHINESE_FRAGMENT_CONTEXT_LENGTH = 160;
+var CHINESE_FRAGMENT_CONTEXT_LENGTH = 70;
 var CHAPTER_SOFT_BUDGET_MS = 55000;
 var CHAPTER_HARD_BUDGET_MS = 85000;
 
+var BAN_PRONOUN_RE = /(?:^|[\s,;:.\-\/()“"'])(?:tôi|tớ|cậu|mình|bạn|anh|em|chị|chú|cháu|bác|con|tao|mày)(?=$|[\s,;:.\-\/()”"'])/i;
+var SAN_LATIN_CHARS = "A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF";
+var SAN_UPPER_CHARS = "A-Z\\u00C0-\\u00DE\\u1EA0-\\u1EFE";
+var SAN_RE_CJK_PERIOD = new RegExp("\\u3002([" + SAN_LATIN_CHARS + "\\u201C\\(\\[\\u3010])", "g");
+var SAN_RE_EM_DASH = new RegExp("([" + SAN_LATIN_CHARS + "0-9\\u201D\\u3011)\\]])\\u2014([" + SAN_LATIN_CHARS + "0-9\\u201C\\u3010(\\[])", "g");
+var SAN_RE_PUNCT_SPACE = new RegExp("([,;:\\!\\?])([" + SAN_LATIN_CHARS + "\\u201C\\(\\[\\u3010])", "g");
+var SAN_RE_SENTENCE_DOT = new RegExp("([" + SAN_LATIN_CHARS + "])\\.([" + SAN_UPPER_CHARS + "])", "g");
+var SAN_RE_ELLIPSIS_JOIN = new RegExp("([" + SAN_LATIN_CHARS + "])\\.\\.\\.([" + SAN_LATIN_CHARS + "])", "g");
+var SAN_RE_OPEN_QUOTE = new RegExp("([" + SAN_LATIN_CHARS + ",.;:!\\?])([\\u201C\\u3010\\(\\[])", "g");
+var SAN_RE_CLOSE_QUOTE = new RegExp("([\\u201D\\u3011)\\]])([" + SAN_LATIN_CHARS + "])", "g");
+
 function execute(text, from, to, source, model, style) {
     var chapterStartMs = new Date().getTime();
+    var chapterDeadlineMs = chapterStartMs + CHAPTER_HARD_BUDGET_MS;
     text = String(text || "");
     from = String(from || "auto");
     to = String(to || "");
@@ -73,9 +87,14 @@ function execute(text, from, to, source, model, style) {
     }
     var isStandaloneBookPrompt = Boolean(customInstruction &&
         (/^\s*<prompt[\s>]/i.test(customInstruction) || /<\/(?:prompt|role|instructions|constraints)>/i.test(customInstruction)));
-    var hardPronounTail = (!isStandaloneBookPrompt && isChineseSource(text, from) && to === "vi")
-        ? ("\n\n" + buildHardPronounLock())
-        : "";
+    var hardPronounTail = "";
+    if (!isStandaloneBookPrompt && isChineseSource(text, from) && to === "vi") {
+        if (source === "chapterContent") {
+            hardPronounTail = "\n\n" + buildHardPronounLock();
+        } else if (source === "detail") {
+            hardPronounTail = "\n\n" + buildCompactPronounLock();
+        }
+    }
     if (hardPronounTail) systemInstruction += hardPronounTail;
 
     var isLineAlignedToc = source === "tableOfContent" && text.indexOf("\n") >= 0;
@@ -110,7 +129,7 @@ function execute(text, from, to, source, model, style) {
         }
     }
 
-    var result = requestTranslation(apiKeys, model, systemInstruction, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, 55000, text);
+    var result = requestTranslation(apiKeys, model, systemInstruction, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, 55000, text, chapterDeadlineMs, false);
     if (result.error) {
         if (typeof llmRecordError === "function") llmRecordError("TRANSLATE", result.error);
         return Response.error(result.error);
@@ -141,7 +160,7 @@ function execute(text, from, to, source, model, style) {
             }
             var retryInput = isLineAlignedToc ? inputForModel : text;
             var retryTimeoutMs = Math.max(15000, Math.min(55000, CHAPTER_HARD_BUDGET_MS - elapsedBeforeRetry));
-            var retry = requestTranslation(apiKeys, model, retryInstruction, retryInput, temperature, maxOutputTokens, bookId, from, to, source, retryTimeoutMs, text);
+            var retry = requestTranslation(apiKeys, model, retryInstruction, retryInput, temperature, maxOutputTokens, bookId, from, to, source, retryTimeoutMs, text, chapterDeadlineMs, false);
             if (retry.error) {
                 if (!echoedQtDraft) {
                     if (typeof llmRecordError === "function") llmRecordError("RETRY", retry.error);
@@ -171,7 +190,7 @@ function execute(text, from, to, source, model, style) {
                     "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
                     "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
                 var pTimeout = Math.max(15000, Math.min(45000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePronoun));
-                var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text);
+                var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true);
                 if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
                     var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
                     if (retryLeaks < leakCount) {
@@ -189,28 +208,36 @@ function execute(text, from, to, source, model, style) {
     if (hasRetryMarker(finalText)) {
         var elapsedBeforeMarker = new Date().getTime() - chapterStartMs;
         var leftForMarker = CHAPTER_HARD_BUDGET_MS - elapsedBeforeMarker;
-        var markerTimeout = Math.max(12000, Math.min(30000, leftForMarker));
-        finalText = repairRetryMarkerLines(
-            model,
-            apiKeys,
-            finalText,
-            text,
-            to,
-            memoryContext.enabled ? memoryContext.prompt : "",
-            maxOutputTokens,
-            bookId,
-            markerTimeout
-        );
+        if (leftForMarker >= 12000) {
+            var markerTimeout = Math.min(30000, leftForMarker);
+            finalText = repairRetryMarkerLines(
+                model,
+                apiKeys,
+                finalText,
+                text,
+                to,
+                memoryContext.enabled ? memoryContext.compactPrompt : "",
+                maxOutputTokens,
+                bookId,
+                markerTimeout,
+                chapterDeadlineMs
+            );
+        } else {
+            finalText = finalText.replace(/(?:\[|\u3010)\s*RETRY\s*(?:\]|\u3011)/gi, "").trim();
+        }
     }
 
-    // 3. Sửa sót chữ Hán (>= 8 chữ dùng AI; 1-7 chữ còn lại tự vá nhanh bằng QT offline 0 token)
+    // 3. Sửa sót chữ Hán: vá mảnh ngắn <= 4 chữ bằng QT offline 0-token trước, rồi >= 8 chữ mới gọi AI
+    if (readBoolean("retry_untranslated_chinese", true) && !translationWritesHan(to) && isChineseSource(text, from) && countChinese(finalText) > 0) {
+        finalText = repairSmallChineseWithQt(finalText, to, 4);
+    }
     var elapsedAfterMain = new Date().getTime() - chapterStartMs;
     var leftForRepair = CHAPTER_HARD_BUDGET_MS - elapsedAfterMain;
     if (shouldRepairChinese(finalText, text, from, to) && leftForRepair >= 12000) {
         var remainingHan = countChinese(finalText);
         if (elapsedAfterMain <= 60000 || remainingHan > 3) {
             var repairTimeout = Math.min(30000, leftForRepair);
-            finalText = repairRemainingChinese(model, apiKeys, finalText, to, memoryContext.enabled ? memoryContext.prompt : "", maxOutputTokens, bookId, repairTimeout);
+            finalText = repairRemainingChinese(model, apiKeys, finalText, to, memoryContext.enabled ? memoryContext.compactPrompt : "", maxOutputTokens, bookId, repairTimeout, chapterDeadlineMs);
             finalText = sanitizeTranslationOutput(finalText, text, to);
         }
     }
@@ -237,7 +264,7 @@ function execute(text, from, to, source, model, style) {
         var sourceName = isChineseSource(text, from) ? translationLanguageName("zh") : translationLanguageName(from);
         var targetName = translationLanguageName(to);
         var syncBudgetMs = Math.max(8000, Math.min(25000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePost));
-        var syncRes = llmDeepSeekSyncContextAndMemory(bookId, text, finalText, sourceName, targetName, memoryContext.prompt, syncBudgetMs, apiKeys);
+        var syncRes = llmDeepSeekSyncContextAndMemory(bookId, text, finalText, sourceName, targetName, memoryContext.compactPrompt || "", syncBudgetMs, apiKeys, model, chapterDeadlineMs);
         if (syncRes && syncRes.memory && syncRes.memory.length > 0 && memoryContext.enabled) {
             persistTranslationMemory(memoryContext, text, syncRes.memory);
         }
@@ -247,7 +274,7 @@ function execute(text, from, to, source, model, style) {
     }
 
     if (allowPostSteps && !usedContextSync && learnMemory) {
-        var learnedItems = extractTranslationMemory(model, apiKeys, text, finalText, from, to, memoryContext.prompt, bookId);
+        var learnedItems = extractTranslationMemory(model, apiKeys, text, finalText, from, to, memoryContext.compactPrompt || "", bookId, chapterDeadlineMs);
         persistTranslationMemory(memoryContext, text, learnedItems);
     }
 
@@ -265,7 +292,7 @@ function isSuspiciouslyTruncated(translated, original, from, to, source) {
 }
 
 // Returns { text, keyIndex, error }.
-function requestTranslation(apiKeys, model, systemInstruction, text, temperature, maxOutputTokens, bookId, from, to, source, timeoutMs, rawOriginal) {
+function requestTranslation(apiKeys, model, systemInstruction, text, temperature, maxOutputTokens, bookId, from, to, source, timeoutMs, rawOriginal, deadlineMs, disableDeepSeekRescue) {
     var checkOriginal = rawOriginal || text;
     var reqTimeout = timeoutMs || 55000;
     var result = llmRequest(
@@ -275,16 +302,17 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
             maxTokens: maxOutputTokens,
             bookId: bookId
         }),
-        reqTimeout
+        reqTimeout,
+        deadlineMs
     );
     if (result.error) {
-        if (typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue(result.error, result.finishReason)) {
+        if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue(result.error, result.finishReason)) {
             var rescueModel = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
             var rescue = llmDeepSeekRequest(
                 systemInstruction,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModel || undefined },
-                55000
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModel || undefined, deadlineMs: deadlineMs },
+                reqTimeout
             );
             if (!rescue.error && (rescue.finishReason === "length" || rescue.finishReason === "max_tokens")) {
                 return {
@@ -316,13 +344,13 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
     }
     // A cut-off chapter would be cached as a finished translation; try DeepSeek rescue (non-thinking) first!
     if (result.finishReason === "length" || result.finishReason === "max_tokens") {
-        if (typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("max_tokens", "max_tokens")) {
+        if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("max_tokens", "max_tokens")) {
             var rescueModelMt = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
             var rescueMt = llmDeepSeekRequest(
                 systemInstruction,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelMt || undefined },
-                55000
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelMt || undefined, deadlineMs: deadlineMs },
+                reqTimeout
             );
             if (!rescueMt.error && rescueMt.text && rescueMt.finishReason !== "length" && rescueMt.finishReason !== "max_tokens") {
                 var rescuedMtText = sanitizeTranslationOutput(
@@ -357,13 +385,13 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
 
     // Truncation Guard: luôn đối chiếu với nguyên văn gốc (kể cả khi bật QT-Polish)
     if (isSuspiciouslyTruncated(translation, checkOriginal, from, to, source)) {
-        if (typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("truncated", "max_tokens")) {
+        if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("truncated", "max_tokens")) {
             var rescueModelTr = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
             var rescueTr = llmDeepSeekRequest(
                 systemInstruction,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelTr || undefined },
-                55000
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelTr || undefined, deadlineMs: deadlineMs },
+                reqTimeout
             );
             if (!rescueTr.error && rescueTr.text && rescueTr.finishReason !== "length" && rescueTr.finishReason !== "max_tokens") {
                 var rescuedTrText = sanitizeTranslationOutput(
@@ -440,9 +468,13 @@ function loadTranslationMemory(text, from, to, source) {
         enabled: false,
         bookId: "",
         prompt: "",
+        compactPrompt: "",
         existing: {},
         included: {},
-        lines: []
+        lines: [],
+        compactPairs: [],
+        promptChars: 0,
+        totalRows: 0
     };
 
     if (!readBoolean("use_translation_memory", true)) return context;
@@ -466,6 +498,7 @@ function loadTranslationMemory(text, from, to, source) {
 
     try {
         var totalRows = localDatabase.count(context.bookId, TRANSLATION_MEMORY_TABLE);
+        context.totalRows = totalRows;
         var rows;
         if (totalRows > MAX_MEMORY_ROWS) {
             var half = Math.floor(MAX_MEMORY_ROWS / 2);
@@ -488,7 +521,9 @@ function loadTranslationMemory(text, from, to, source) {
             var rowKey = String(rows[i].key || "").trim();
             if (!rowKey) continue;
             context.existing[rowKey] = true;
-            addStoredMemoryLine(context, rowKey, String(rows[i].value || ""), text);
+            if (context.lines.length < MAX_MEMORY_MATCHES && context.promptChars < MAX_MEMORY_PROMPT_CHARS) {
+                addStoredMemoryLine(context, rowKey, String(rows[i].value || ""), text);
+            }
         }
 
     } catch (databaseError) {}
@@ -508,12 +543,16 @@ function loadTranslationMemory(text, from, to, source) {
     if (context.lines.length > 0) {
         context.prompt = "Dùng chính xác bộ nhớ dịch riêng của truyện dưới đây; không đổi tên hoặc diễn giải lại các mục đã có:\n" +
             context.lines.join("\n");
+        context.compactPrompt = "BỘ NHỚ HIỆN CÓ (source=target):\n" + context.compactPairs.join("\n");
     }
 
     return context;
 }
 
 function addStoredMemoryLine(context, source, rawValue, text) {
+    var rawHasAliases = rawValue.indexOf('"aliases"') >= 0;
+    if (!rawHasAliases && !translationTermInText(text, source)) return;
+
     var target = rawValue;
     var kind = "term";
     var note = "";
@@ -527,25 +566,33 @@ function addStoredMemoryLine(context, source, rawValue, text) {
         if (data && data.note) note = String(data.note);
         if (data && Array.isArray(data.aliases)) aliases = data.aliases;
         if (data && data.gender && data.gender !== "unknown") details.push("giới tính: " + oneLine(data.gender));
-        if (data && data.role) details.push("vai trò: " + oneLine(data.role));
+        if (data && data.role) {
+            var roleStr = oneLine(data.role);
+            if (roleStr.length > 60) roleStr = roleStr.substring(0, 60);
+            details.push("vai trò: " + roleStr);
+        }
         if (data && Array.isArray(data.relationships)) {
-            for (var relationshipIndex = 0; relationshipIndex < data.relationships.length; relationshipIndex++) {
+            var relCount = Math.min(2, data.relationships.length);
+            for (var relationshipIndex = 0; relationshipIndex < relCount; relationshipIndex++) {
                 var relationship = data.relationships[relationshipIndex];
                 if (!relationship || !relationship["with"] || !relationship.type) continue;
                 var relationshipText = oneLine(relationship["with"]) + ": " + oneLine(relationship.type);
-                var banPronounRe = /(?:^|[\s,;:.\-\/()“"'])(?:tôi|tớ|cậu|mình|bạn|anh|em|chị|chú|cháu|bác|con|tao|mày)(?=$|[\s,;:.\-\/()”"'])/i;
                 var addrTo = oneLine(relationship.addressTo || "");
                 var addrFrom = oneLine(relationship.addressFrom || "");
-                if (addrTo && !(context.chinese && context.to === "vi" && banPronounRe.test(addrTo))) {
+                if (addrTo && !(context.chinese && context.to === "vi" && BAN_PRONOUN_RE.test(addrTo))) {
                     relationshipText += ", gọi họ: " + addrTo;
                 }
-                if (addrFrom && !(context.chinese && context.to === "vi" && banPronounRe.test(addrFrom))) {
+                if (addrFrom && !(context.chinese && context.to === "vi" && BAN_PRONOUN_RE.test(addrFrom))) {
                     relationshipText += ", họ gọi lại: " + addrFrom;
                 }
                 details.push("quan hệ " + relationshipText);
             }
         }
-        if (data && data.autoNote) details.push(oneLine(data.autoNote));
+        if (data && data.autoNote) {
+            var autoNoteStr = oneLine(data.autoNote);
+            if (autoNoteStr.length > 60) autoNoteStr = autoNoteStr.substring(0, 60);
+            details.push(autoNoteStr);
+        }
     } catch (e) {}
 
     var matched = translationTermInText(text, source);
@@ -560,8 +607,8 @@ function addStoredMemoryLine(context, source, rawValue, text) {
 
     if (note) details.unshift(note);
     var displaySource = source;
-    if (validAliases.length > 0) displaySource += " (còn gọi: " + validAliases.join(", ") + ")";
-    addMemoryLine(context, displaySource, target, kind, details.join("; "));
+    if (validAliases.length > 0) displaySource += " (còn gọi: " + validAliases.slice(0, 3).join(", ") + ")";
+    addMemoryLine(context, displaySource, target, kind, details.join("; "), source);
     context.included[source] = true;
 }
 
@@ -576,17 +623,26 @@ function addBookDictionary(context, text, dictionary, kind) {
     }
 }
 
-function addMemoryLine(context, source, target, kind, note) {
+function addMemoryLine(context, source, target, kind, note, rawSource) {
     if (!source || !target || context.included[source]) return;
     // A Chinese "translation" tells the model to keep the source text and snowballs into
     // fully untranslated chapters; ignore such entries, including ones already stored.
     if (containsChinese(target) && !translationWritesHan(context.to)) return;
-    if (context.lines.length >= MAX_MEMORY_MATCHES) return;
+    if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) return;
 
     context.included[source] = true;
-    var line = "- " + oneLine(source) + " => " + oneLine(target) + " [" + oneLine(kind || "term") + "]";
+    var cleanTarget = oneLine(target);
+    var line = "- " + oneLine(source) + " => " + cleanTarget + " [" + oneLine(kind || "term") + "]";
     if (note) line += " — " + oneLine(note);
+    if (line.length > MAX_MEMORY_LINE_CHARS) {
+        line = line.substring(0, MAX_MEMORY_LINE_CHARS - 3) + "...";
+    }
+    if (context.promptChars + line.length > MAX_MEMORY_PROMPT_CHARS && context.lines.length > 0) return;
     context.lines.push(line);
+    context.promptChars += line.length + 1;
+    if (context.compactPairs) {
+        context.compactPairs.push(oneLine(rawSource || source) + "=" + cleanTarget);
+    }
 }
 
 function parseTranslationResult(value, expectsMemory) {
@@ -715,12 +771,14 @@ function sanitizeTranslationOutput(text, original, to) {
             stash.push(match);
             return token;
         }
-        out = out.replace(/<\/?[a-zA-Z][^>\r\n]*>/g, protectToken);
-        out = out.replace(/https?:\/\/[^\s<>"'\)\]\u201D]+/gi, protectToken);
-        out = out.replace(/\bwww\.[^\s<>"'\)\]\u201D]+/gi, protectToken);
+        var hasTagsOrUrls = out.indexOf("<") >= 0 || out.indexOf("http") >= 0 || out.indexOf("www.") >= 0;
+        if (hasTagsOrUrls) {
+            out = out.replace(/<\/?[a-zA-Z][^>\r\n]*>/g, protectToken);
+            out = out.replace(/https?:\/\/[^\s<>"'\)\]\u201D]+/gi, protectToken);
+            out = out.replace(/\bwww\.[^\s<>"'\)\]\u201D]+/gi, protectToken);
+        }
 
-        var L = "A-Za-z\\u00C0-\\u024F\\u1E00-\\u1EFF";
-        out = out.replace(new RegExp("\\u3002([" + L + "\\u201C\\(\\[\\u3010])", "g"), ". $1");
+        out = out.replace(SAN_RE_CJK_PERIOD, ". $1");
         // Dọn dòng phân cảnh trang trí (———, ===, ~~~, ···, ◆◇◆, ★★★) đứng trơ trọi; giữ nguyên dòng ...... im lặng
         out = out.replace(/(^|\n)[ \t]*[\u2014\u2500=~\-\u00B7\u2022\u25C6\u25C7\u2605\u2606\u203B\uFF0A]{3,}[ \t]*(?=\n|$)/g, "$1");
         out = out
@@ -746,17 +804,16 @@ function sanitizeTranslationOutput(text, original, to) {
         out = out.replace(/\[([^\r\n\u3010\u3011\[\]]+)\u3011/g, "[$1]");
 
         // Khoảng trắng chuẩn cho TTS (giữ nguyên số 3.14, 1,000, 12:30, HP:100)
-        var U = "A-Z\u00C0-\u00DE\u1EA0-\u1EFE";
-        out = out.replace(new RegExp("([" + L + "0-9\u201D\u3011)\\]])\\u2014([" + L + "0-9\u201C\u3010(\\[])", "g"), "$1 \u2014 $2");
+        out = out.replace(SAN_RE_EM_DASH, "$1 \u2014 $2");
         out = out.replace(/[ \t]*\u2014[ \t]*([\u201D\)\]\u3011\n]|$)/g, " \u2014$1");
         out = out.replace(/[ \t]+([,.;:!?\)\]\u201D\u3011])/g, "$1");
         out = out.replace(/([\(\[\u201C\u3010])[ \t]+/g, "$1");
-        out = out.replace(new RegExp("([,;:\\!\\?])([" + L + "\\u201C\\(\\[\\u3010])", "g"), "$1 $2");
+        out = out.replace(SAN_RE_PUNCT_SPACE, "$1 $2");
         out = out.replace(/([!?])([0-9])/g, "$1 $2");
-        out = out.replace(new RegExp("([" + L + "])\\.([" + U + "])", "g"), "$1. $2");
-        out = out.replace(new RegExp("([" + L + "])\\.\\.\\.([" + L + "])", "g"), "$1... $2");
-        out = out.replace(new RegExp("([" + L + ",.;:!\\?])([\u201C\u3010\(\[])", "g"), "$1 $2");
-        out = out.replace(new RegExp("([\\u201D\\u3011)\\]])([" + L + "])", "g"), "$1 $2");
+        out = out.replace(SAN_RE_SENTENCE_DOT, "$1. $2");
+        out = out.replace(SAN_RE_ELLIPSIS_JOIN, "$1... $2");
+        out = out.replace(SAN_RE_OPEN_QUOTE, "$1 $2");
+        out = out.replace(SAN_RE_CLOSE_QUOTE, "$1 $2");
         out = out.replace(/[ \t]{2,}/g, " ");
         out = out.replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n");
         out = out.replace(/\n{3,}/g, "\n\n");
@@ -766,6 +823,17 @@ function sanitizeTranslationOutput(text, original, to) {
         });
     }
     return out.trim();
+}
+
+function copyPlainMap(dict) {
+    var out = {};
+    if (!dict) return out;
+    for (var k in dict) {
+        if (Object.prototype.hasOwnProperty.call(dict, k)) {
+            out[String(k)] = dict[k];
+        }
+    }
+    return out;
 }
 
 function qtAlreadyKnowsTranslation(src, tgt, isNameKind) {
@@ -875,11 +943,15 @@ function qtPromotePendingTerms(bookId, text) {
     if (!bookId || !readBoolean("sync_memory_to_qt", true)) return 0;
     var minHits = Math.round(readNumber("qt_sync_min_hits", 2, 1, 5));
     var pending = qtLoadPending(bookId);
+    var hasAny = false;
+    for (var pk in pending) {
+        if (pending.hasOwnProperty(pk)) { hasAny = true; break; }
+    }
+    if (!hasAny) return 0;
+
     var value = String(text || "");
-    var qtNames = {};
-    var qtVp = {};
-    try { qtNames = localBook.getQtNames() || {}; } catch (eN) {}
-    try { qtVp = localBook.getQtVietPhrases() || {}; } catch (eV) {}
+    var qtNames = null;
+    var qtVp = null;
 
     var changed = false;
     var written = 0;
@@ -890,6 +962,10 @@ function qtPromotePendingTerms(bookId, text) {
         entry.n = Number(entry.n || 1) + 1;
         changed = true;
         if (entry.n >= minHits) {
+            if (qtNames === null) {
+                try { qtNames = copyPlainMap(localBook.getQtNames()); } catch (eN) { qtNames = {}; }
+                try { qtVp = copyPlainMap(localBook.getQtVietPhrases()); } catch (eV) { qtVp = {}; }
+            }
             if (qtWriteEntry(src, String(entry.t || ""), String(entry.k || "term"), qtNames, qtVp, bookId)) written++;
             delete pending[src];
         }
@@ -917,6 +993,15 @@ function persistTranslationMemory(context, input, items) {
         var kind = normalizeMemoryKind(item.kind);
         qtSyncItems.push({ source: source, target: target, kind: kind });
         if (context.existing[source]) continue;
+        if (context.totalRows > MAX_MEMORY_ROWS) {
+            try {
+                var midRow = localDatabase.get(context.bookId, TRANSLATION_MEMORY_TABLE, source);
+                if (midRow !== null && midRow !== undefined) {
+                    context.existing[source] = true;
+                    continue;
+                }
+            } catch (eMid) {}
+        }
         var note = oneLine(String(item.note || ""));
         if (note.length > 300) note = note.substring(0, 300);
 
@@ -936,7 +1021,7 @@ function persistTranslationMemory(context, input, items) {
     syncItemsToQtDictionary(qtSyncItems, context.chinese, context.to, context.bookId);
 }
 
-function extractTranslationMemory(model, apiKeys, original, translated, from, to, memoryPrompt, bookId) {
+function extractTranslationMemory(model, apiKeys, original, translated, from, to, memoryPrompt, bookId, deadlineMs) {
     var sourceName = isChineseSource(original, from) ? translationLanguageName("zh") : translationLanguageName(from);
     var targetName = translationLanguageName(to);
     var instruction = "Xác định tối đa 20 tên riêng, địa danh, tổ chức, danh hiệu hoặc thuật ngữ lặp lại có độ tin cậy cao trong nguyên văn (" + sourceName + "). " +
@@ -944,13 +1029,16 @@ function extractTranslationMemory(model, apiKeys, original, translated, from, to
         "Chỉ trả về một đối tượng JSON có mảng memory; mỗi phần tử gồm source, target, kind và note. " +
         "Mỗi source phải là chuỗi con chính xác trong NGUYÊN VĂN, viết đúng như nguyên văn. Không lấy từ thông thường. Nếu không chắc chắn thì bỏ qua mục đó.";
     if (memoryPrompt) instruction += "\n\n" + memoryPrompt;
-    var userText = "NGUYÊN VĂN:\n" + original + "\n\nBẢN DỊCH:\n" + translated;
+    var userText = "NGUYÊN VĂN:\n" + String(original || "").substring(0, 6000) +
+        "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 6000);
 
     try {
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : model;
         var response = llmRequest(
             apiKeys,
-            llmBuildBody(model, instruction, userText, { temperature: 0, maxTokens: 2048, json: true, bookId: bookId }),
-            30000
+            llmBuildBody(analysisModel, instruction, userText, { temperature: 0, maxTokens: 2048, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+            30000,
+            deadlineMs
         );
         if (response.error || !response.text) return [];
         var result = parseTranslationJson(stripCodeFence(response.text));
@@ -978,7 +1066,7 @@ function shouldRepairChinese(translated, original, from, to) {
     return true;
 }
 
-function repairSmallChineseWithQt(draft, to) {
+function repairSmallChineseWithQt(draft, to, maxFragLen) {
     if (to !== "vi" || typeof Qt === "undefined" || !Qt || typeof Qt.translate !== "function") return draft;
     var previous = String(draft || "");
     var matches = previous.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) || [];
@@ -988,6 +1076,7 @@ function repairSmallChineseWithQt(draft, to) {
     for (var i = 0; i < matches.length && frags.length < MAX_CHINESE_REPAIR_FRAGMENTS; i++) {
         var f = String(matches[i] || "");
         if (!f || seen[f]) continue;
+        if (maxFragLen && f.length > maxFragLen) continue;
         seen[f] = true;
         frags.push(f);
     }
@@ -1006,7 +1095,7 @@ function repairSmallChineseWithQt(draft, to) {
     return repaired;
 }
 
-function repairRemainingChinese(model, apiKeys, draft, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs) {
+function repairRemainingChinese(model, apiKeys, draft, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs, deadlineMs) {
     var previous = String(draft || "");
     var matches = previous.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) || [];
     var seen = {};
@@ -1075,7 +1164,7 @@ function chineseFragmentContext(text, fragment) {
     return value.substring(start, end);
 }
 
-function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs) {
+function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs, deadlineMs) {
     var instruction = "Dịch mọi cụm tiếng Trung được cung cấp sang " + translationLanguageName(to) + " tự nhiên để chèn vào bản dịch văn học hiện có. " +
         "Chỉ dùng ngữ cảnh của từng mục để xác định nghĩa và tên riêng; không dịch hoặc trả lại phần ngữ cảnh. " +
         "Chỉ trả về một đối tượng JSON hợp lệ, không dùng Markdown, theo đúng cấu trúc: " +
@@ -1089,35 +1178,40 @@ function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, 
         var useDs = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
         var reqBodyItems = JSON.stringify({ items: items });
         var reqTimeout = repairTimeoutMs || 30000;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : LLM_ANALYSIS_MODEL;
         if (useDs) {
             response = llmDeepSeekRequest(
                 instruction,
                 reqBodyItems,
-                { temperature: 0, maxTokens: Math.min(maxOutputTokens || 4096, 4096), json: true },
+                { temperature: 0, maxTokens: Math.min(maxOutputTokens || 4096, 4096), json: true, deadlineMs: deadlineMs },
                 reqTimeout
             );
             if ((!response || response.error) && Array.isArray(apiKeys) && apiKeys.length > 0) {
                 response = llmRequest(
                     apiKeys,
-                    llmBuildBody(LLM_ANALYSIS_MODEL, instruction, reqBodyItems, {
+                    llmBuildBody(analysisModel, instruction, reqBodyItems, {
                         temperature: 0,
                         maxTokens: Math.min(maxOutputTokens || 4096, 4096),
                         json: true,
-                        bookId: bookId
+                        bookId: bookId,
+                        thinkingLevel: "MINIMAL"
                     }),
-                    reqTimeout
+                    reqTimeout,
+                    deadlineMs
                 );
             }
         } else {
             response = llmRequest(
                 apiKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, reqBodyItems, {
+                llmBuildBody(analysisModel, instruction, reqBodyItems, {
                     temperature: 0,
                     maxTokens: Math.min(maxOutputTokens || 4096, 4096),
                     json: true,
-                    bookId: bookId
+                    bookId: bookId,
+                    thinkingLevel: "MINIMAL"
                 }),
-                reqTimeout
+                reqTimeout,
+                deadlineMs
             );
         }
         if (response.error) return null;
@@ -1232,6 +1326,19 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
     var isStandaloneCustomPrompt = customInstruction &&
         (/^\s*<prompt[\s>]/i.test(customInstruction) || /<\/(?:prompt|role|instructions|constraints)>/i.test(customInstruction));
 
+    if (!isStandaloneCustomPrompt && (source === "tableOfContent" || source === "detail" || source === "discovery")) {
+        var shortTask = source === "tableOfContent"
+            ? "Giữ nguyên số thứ tự chương và dịch tiêu đề ngắn gọn, chuẩn xác."
+            : (source === "detail"
+                ? "Giữ nguyên các nhãn thông tin và mọi cấu trúc HTML."
+                : "Dịch tiêu đề, thẻ và mô tả ngắn một cách súc tích.");
+        var shortPrompt = "Dịch từ " + sourceLanguage + " sang " + targetLanguage + ". " + shortTask +
+            " Không thêm giải thích hay Markdown; không để sót ngôn ngữ gốc.";
+        if (customInstruction) shortPrompt += "\n\nYÊU CẦU RIÊNG:\n" + customInstruction;
+        if (memoryPrompt) shortPrompt += "\n\n" + memoryPrompt;
+        return shortPrompt;
+    }
+
     var template;
     if (isStandaloneCustomPrompt) {
         // Khi người dùng dán full XML prompt vào "Yêu cầu dịch riêng cho truyện":
@@ -1336,7 +1443,7 @@ function hasRetryMarker(text) {
     return /(?:\[|\u3010)\s*RETRY\s*(?:\]|\u3011)/i.test(String(text || ""));
 }
 
-function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPrompt, maxOutputTokens, bookId, timeoutMs) {
+function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPrompt, maxOutputTokens, bookId, timeoutMs, deadlineMs) {
     var outLines = String(draft || "").replace(/\r\n/g, "\n").split("\n");
     var srcLines = String(original || "").replace(/\r\n/g, "\n").split("\n");
     var sameCount = outLines.length === srcLines.length;
@@ -1370,24 +1477,27 @@ function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPromp
     try {
         var response = null;
         var useDsRetry = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : LLM_ANALYSIS_MODEL;
         if (useDsRetry) {
             response = llmDeepSeekRequest(
                 instruction,
                 JSON.stringify({ items: retryItems }),
-                { temperature: 0.1, maxTokens: Math.min(maxOutputTokens || 4096, 4096), json: true },
+                { temperature: 0.1, maxTokens: Math.min(maxOutputTokens || 4096, 4096), json: true, deadlineMs: deadlineMs },
                 timeoutMs || 25000
             );
         }
         if (!response || response.error) {
             response = llmRequest(
                 apiKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, JSON.stringify({ items: retryItems }), {
+                llmBuildBody(analysisModel, instruction, JSON.stringify({ items: retryItems }), {
                     temperature: 0.1,
                     maxTokens: Math.min(maxOutputTokens || 4096, 4096),
                     json: true,
-                    bookId: bookId
+                    bookId: bookId,
+                    thinkingLevel: "MINIMAL"
                 }),
-                timeoutMs || 25000
+                timeoutMs || 25000,
+                deadlineMs
             );
         }
         if (response && !response.error && response.text) {
@@ -1470,8 +1580,8 @@ function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock) {
 function countForbiddenVietnamesePronouns(text) {
     var value = String(text || "");
     if (!value) return 0;
-    // Loại bỏ các cụm danh/động từ phổ biến chứa "mày" / "tôi" / "cậu" (nhíu mày, bề tôi, mày kiếm, cậu ấm...)
-    var benignRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:(?:bề|bầy)\s+tôi|tôi\s+(?:luyện|thép|trung|tớ|đòi)|vôi\s+tôi|(?:nhíu|cau|nhướng|giãn|chân|lông|đầu|mặt|đôi|nét|hàng|cặp)\s+mày|mày\s+(?:ngài|liễu|kiếm|rậm|thanh)|cậu\s+(?:ấm|mợ)|ông\s+cậu)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    // Loại bỏ các cụm danh/động từ phổ biến chứa "mày" / "tôi" / "cậu" (nhíu mày, bề tôi, mày kiếm, cậu bé, mày mò, tôi rèn...)
+    var benignRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:(?:bề|bầy)\s+tôi|tôi\s+(?:luyện|thép|trung|tớ|đòi|rèn)|(?:vôi|lò|nước)\s+tôi|(?:nhíu|cau|nhướng|giãn|chân|lông|đầu|mặt|đôi|nét|hàng|cặp|nhăn)\s+mày|mày\s+(?:ngài|liễu|kiếm|rậm|thanh|mò|râu|khẽ|hơi|nhăn|cau|nhíu)|cậu\s+(?:ấm|mợ|bé|nhóc|chủ|ruột|út|cả|hai|ba|tư|năm)|ông\s+cậu)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
     var cleaned = value.replace(benignRe, " ");
     var re = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+mình|tụi\s+mình|bọn\s+tôi|các\s+bạn|bọn\s+em|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
     var matches = cleaned.match(re);

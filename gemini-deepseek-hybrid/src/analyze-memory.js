@@ -135,8 +135,9 @@ function analysisCollectChapters(info, limit) {
         }
         if (!content || !content.content) continue;
 
-        var raw = (typeof content.content === "string") ? content.content : content.content.raw;
-        if (raw === null || raw === undefined) raw = content.content[""];
+        var cObj = content.content;
+        var raw = (typeof cObj === "string" || (typeof cObj === "object" && typeof cObj.charAt === "function")) ? cObj : cObj.raw;
+        if (raw === null || raw === undefined) raw = cObj[""];
         if (raw === null || raw === undefined || String(raw).trim() === "") continue;
         var cleaned = analysisCleanContent(String(raw));
         if (!cleaned) continue;

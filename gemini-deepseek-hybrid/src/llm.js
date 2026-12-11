@@ -21,6 +21,9 @@ var LLM_CTX_TICK_PREFIX = "gemini_ctx_tick_v1_";
 var LLM_QT_PENDING_PREFIX = "gemini_qt_pending_v1_";
 var LLM_QT_SYNC_LOG_PREFIX = "gemini_qt_synced_log_v1_";
 var LLM_DAILY_USAGE_KEY = "gemini_daily_usage_v1";
+var LLM_BOOK_LRU_KEY = "gemini_book_lru_v1";
+var LLM_MAX_TRACKED_BOOKS = 40;
+var LLM_STREAK_TTL_MS = 15 * 60000;
 var LLM_CONTEXT_BRIDGE_MAX_CHARS = 450;
 var LLM_STORY_STATE_MAX_CHARS = 900;
 
@@ -176,8 +179,8 @@ function llmAddDeepSeekConfig(config) {
     };
     config[translationConfigKey("deepseek_memory_interval")] = {
         title: "2.3. Chu kỳ học tên riêng mới (số chương)",
-        subtitle: "Mặc định 3 (tiết kiệm ~50% token); nhập 0 nếu đã có file Names chuẩn và chỉ cần nhớ mạch truyện",
-        "default": "3",
+        subtitle: "Mặc định 4 (khớp 2.2b=2, chạy 50% số chương); nhập 0 nếu đã có file Names chuẩn và chỉ cần nhớ mạch truyện",
+        "default": "4",
         mode: "input",
         format: "number"
     };
@@ -320,8 +323,8 @@ function llmCreatePayloadForModel(apiModel, presetInfo, isCustom, systemPrompt, 
     if (!isCustom && info) {
         if (info.thinkingMode === "budget") {
             generationConfig.thinkingConfig = { thinkingBudget: info.thinkingBudget };
-        } else if (info.thinkingMode === "level" && info.thinkingLevel) {
-            generationConfig.thinkingConfig = { thinkingLevel: info.thinkingLevel };
+        } else if (info.thinkingMode === "level" && (options.thinkingLevel || info.thinkingLevel)) {
+            generationConfig.thinkingConfig = { thinkingLevel: options.thinkingLevel || info.thinkingLevel };
         }
     }
 
@@ -364,6 +367,12 @@ function llmBuildBody(model, systemPrompt, userText, options) {
     };
 }
 
+function llmPickAnalysisModel(primaryModel) {
+    var norm = llmNormalizeModel(primaryModel);
+    if (norm === "gemini-3.5-flash-lite") return "gemini-3.1-flash-lite";
+    return LLM_ANALYSIS_MODEL;
+}
+
 // === DeepSeek (Gitapihub) Coordinator Engine ===
 function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
     if (!llmReadBoolConfig("enable_deepseek", true)) {
@@ -400,7 +409,12 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
     var hasFallbackAttempt = maxAttempts > 1;
     var isShortSync = Boolean(timeout && timeout <= 30000);
     var dsStart = new Date().getTime();
-    var dsBudget = isShortSync ? timeout : Math.max(timeout || 45000, 70000);
+    var callerRem = (options && options.deadlineMs) ? Math.max(0, Number(options.deadlineMs) - dsStart) : 0;
+    var baseBudget = timeout || 45000;
+    var dsBudget = (options && options.deadlineMs) ? Math.min(baseBudget, callerRem) : baseBudget;
+    if (dsBudget < 8000) {
+        return { text: "", finishReason: "", error: "DeepSeek: hết ngân sách thời gian của chương", keyIndex: -1 };
+    }
     var dsState = llmLoadState(dsStart);
     var deadDsIdx = {};
     var lastError = "";
@@ -443,6 +457,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         } catch (e) {
             var dsErrSec = Math.round((new Date().getTime() - dsReqAt) / 1000);
             lastError = "DeepSeek [" + activeModel + "] (" + dsErrSec + "s): " + String(e);
+            if (dsKeys.length === 1 && dsModel === fallbackModel) break;
             continue;
         }
         if (!response) {
@@ -569,6 +584,7 @@ function llmSaveStoryState(bookId, stateText) {
         }
         if (cleaned) {
             localStorage.setItem(LLM_STORY_STATE_PREFIX + String(bookId), cleaned);
+            llmTouchBookStorage(bookId);
         }
     } catch (e) {}
 }
@@ -606,6 +622,7 @@ function llmSaveContextBridge(bookId, translatedText, minChars) {
         }
         if (tail) {
             localStorage.setItem(LLM_CONTEXT_BRIDGE_PREFIX + String(bookId), tail);
+            llmTouchBookStorage(bookId);
         }
     } catch (e) {}
 }
@@ -628,7 +645,47 @@ function llmCommitSyncCounter(bookId, nextCount) {
     } catch (e) {}
 }
 
-function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceName, targetName, memoryPrompt, syncTimeoutMs, apiKeys) {
+function llmTouchBookStorage(bookId) {
+    if (!bookId) return;
+    var bid = String(bookId);
+    try {
+        var now = new Date().getTime();
+        var list = [];
+        try {
+            var raw = localStorage.getItem(LLM_BOOK_LRU_KEY);
+            if (raw) {
+                var parsed = JSON.parse(String(raw));
+                if (Array.isArray(parsed)) list = parsed;
+            }
+        } catch (eP) { list = []; }
+        var last = list.length > 0 ? list[list.length - 1] : null;
+        if (last && last.id === bid && (now - Number(last.at || 0)) < 300000) return;
+
+        var nextList = [];
+        for (var i = 0; i < list.length; i++) {
+            if (list[i] && list[i].id && list[i].id !== bid) {
+                nextList.push(list[i]);
+            }
+        }
+        nextList.push({ id: bid, at: now });
+        while (nextList.length > LLM_MAX_TRACKED_BOOKS) {
+            var evicted = nextList.shift();
+            if (evicted && evicted.id) {
+                var eid = String(evicted.id);
+                localStorage.removeItem(LLM_STORY_STATE_PREFIX + eid);
+                localStorage.removeItem(LLM_CONTEXT_BRIDGE_PREFIX + eid);
+                localStorage.removeItem(LLM_DS_SYNC_COUNT_PREFIX + eid);
+                localStorage.removeItem(LLM_CTX_TICK_PREFIX + eid);
+                localStorage.removeItem(LLM_QT_PENDING_PREFIX + eid);
+                localStorage.removeItem(LLM_QT_SYNC_LOG_PREFIX + eid);
+                localStorage.removeItem("memory_languages_" + eid);
+            }
+        }
+        localStorage.setItem(LLM_BOOK_LRU_KEY, JSON.stringify(nextList));
+    } catch (e) {}
+}
+
+function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceName, targetName, memoryPrompt, syncTimeoutMs, apiKeys, primaryModel, deadlineMs) {
     if (!bookId) {
         return { storyState: "", memory: [], mode: "off" };
     }
@@ -640,8 +697,8 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     }
 
     var useBridge = llmReadBoolConfig("use_context_bridge", true);
-    var intervalRaw = parseInt(llmReadConfig("deepseek_memory_interval", "3"), 10);
-    var interval = isNaN(intervalRaw) || intervalRaw < 0 ? 3 : intervalRaw;
+    var intervalRaw = parseInt(llmReadConfig("deepseek_memory_interval", "4"), 10);
+    var interval = isNaN(intervalRaw) || intervalRaw < 0 ? 4 : intervalRaw;
     var ctxIntervalRaw = parseInt(llmReadConfig("context_sync_interval", "2"), 10);
     var ctxInterval = isNaN(ctxIntervalRaw) || ctxIntervalRaw < 1 ? 1 : ctxIntervalRaw;
     var tick = 1;
@@ -672,34 +729,41 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
             "2) \"memory\" (mảng tối đa 15 phần tử): chỉ gồm tên riêng, địa danh, tổ chức, đạo cụ hoặc thuật ngữ MỚI chưa có trong bộ nhớ; mỗi phần tử có {source, target, kind, note} với source là chuỗi chính xác trong nguyên văn, kind thuộc character|place|organization|term.";
         if (memoryPrompt) instruction += "\n\nBỘ NHỚ HIỆN CÓ:\n" + memoryPrompt;
         if (prevState) userText += "TRẠNG THÁI NGỮ CẢNH CŨ:\n" + prevState + "\n\n";
-        userText += "NGUYÊN VĂN:\n" + String(original || "").substring(0, 10000) +
-            "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 10000);
+        userText += "NGUYÊN VĂN:\n" + String(original || "").substring(0, 6000) +
+            "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 6000);
         maxTokens = 1536;
     } else {
-        // Chế độ tiết kiệm ~50% input token: CHỈ gửi bản dịch tiếng Việt để cập nhật mạch truyện & xưng hô
+        // Chế độ tiết kiệm ~50% input token: CHỈ gửi trích đầu+cuối bản dịch tiếng Việt để cập nhật mạch truyện & xưng hô
         instruction = "Bạn là bộ não điều phối ngữ cảnh truyện. Dựa trên TRẠNG THÁI CŨ (nếu có) và BẢN DỊCH chương vừa xong, hãy trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không Markdown) có dạng {\"story_state\": \"<tóm tắt mạch truyện tiếng Việt>\"} (tối đa 140 từ tiếng Việt): gồm 2 phần [BỐI CẢNH] bối cảnh/phó bản & tình tiết kết chương và [XƯNG HÔ] chỉ ghi danh xưng và cặp khóa cứng ta - ngươi hoặc ta - ngài (CẤM ghi tôi/tớ/cậu/bạn/anh-em/chú-cháu/con-mẹ; nếu bản dịch vừa rồi lọt thì tự chuẩn hóa lại về ta - ngươi). Nếu chương quá ngắn hoặc là lời tác giả không có tình tiết mới, hãy giữ nguyên TRẠNG THÁI NGỮ CẢNH CŨ.";
         if (prevState) userText += "TRẠNG THÁI NGỮ CẢNH CŨ:\n" + prevState + "\n\n";
-        userText += "BẢN DỊCH CHƯƠNG VỪA XONG:\n" + String(translated || "").substring(0, 10000);
+        var trFull = String(translated || "");
+        var trSample = trFull.length <= 3500
+            ? trFull
+            : (trFull.substring(0, 1200).trim() + "\n[...]\n" + trFull.substring(trFull.length - 2300).trim());
+        userText += "BẢN DỊCH CHƯƠNG VỪA XONG:\n" + trSample;
         maxTokens = 512;
     }
 
     try {
         var res;
         var reqTimeout = syncTimeoutMs || 25000;
+        var analysisModel = llmPickAnalysisModel(primaryModel);
         if (useDs) {
-            res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true }, reqTimeout);
+            res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, deadlineMs: deadlineMs }, reqTimeout);
             if ((res.error || !res.text) && gemKeys.length > 0) {
                 res = llmRequest(
                     gemKeys,
-                    llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId }),
-                    reqTimeout
+                    llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+                    reqTimeout,
+                    deadlineMs
                 );
             }
         } else {
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId }),
-                reqTimeout
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+                reqTimeout,
+                deadlineMs
             );
         }
         if (res.error || !res.text) return { storyState: "", memory: [], mode: includeMemory ? "full" : "lite" };
@@ -726,6 +790,7 @@ function llmQtAppendSyncLog(bookId, source, target) {
         list.push(String(source) + "=" + String(target));
         if (list.length > 30) list = list.slice(list.length - 30);
         localStorage.setItem(key, JSON.stringify(list));
+        llmTouchBookStorage(bookId);
     } catch (e) {}
 }
 
@@ -760,6 +825,24 @@ function llmLoadDailyUsage(now) {
     } catch (e) {
         return empty;
     }
+}
+
+function llmFlushDailyUsageErrors(pendingErrCounts, now) {
+    if (!pendingErrCounts) return;
+    var hasAny = false;
+    for (var k in pendingErrCounts) {
+        if (pendingErrCounts.hasOwnProperty(k) && pendingErrCounts[k] > 0) { hasAny = true; break; }
+    }
+    if (!hasAny) return;
+    try {
+        var usage = llmLoadDailyUsage(now);
+        for (var m in pendingErrCounts) {
+            if (!pendingErrCounts.hasOwnProperty(m) || pendingErrCounts[m] <= 0) continue;
+            if (!usage.models[m]) usage.models[m] = { ok: 0, err: 0 };
+            usage.models[m].err = Number(usage.models[m].err || 0) + pendingErrCounts[m];
+        }
+        localStorage.setItem(LLM_DAILY_USAGE_KEY, JSON.stringify(usage));
+    } catch (e) {}
 }
 
 function llmRecordDailyUsage(providerOrModel, ok, now) {
@@ -835,10 +918,15 @@ function llmLoadState(now) {
             for (var om in parsed.modelOverload) {
                 if (!parsed.modelOverload.hasOwnProperty(om)) continue;
                 var ov = parsed.modelOverload[om];
-                if (ov && typeof ov === "object" && (Number(ov.until || 0) > now || Number(ov.streak || 0) > 0)) {
+                if (!ov || typeof ov !== "object") continue;
+                var ovUntil = Number(ov.until || 0) > now ? Number(ov.until) : 0;
+                var ovStreakAt = Number(ov.streakAt || 0);
+                var ovStreak = (Number(ov.streak || 0) > 0 && (now - ovStreakAt) < LLM_STREAK_TTL_MS) ? Number(ov.streak) : 0;
+                if (ovUntil > 0 || ovStreak > 0) {
                     state.modelOverload[om] = {
-                        streak: Number(ov.streak || 0),
-                        until: Number(ov.until || 0) > now ? Number(ov.until) : 0
+                        streak: ovStreak,
+                        streakAt: ovStreak > 0 ? ovStreakAt : 0,
+                        until: ovUntil
                     };
                 }
             }
@@ -855,14 +943,16 @@ function llmLoadState(now) {
                     }
                 }
                 var coolUntil = b.coolUntil && Number(b.coolUntil) > now ? Number(b.coolUntil) : 0;
-                var rpmStreak = Number(b.rpmStreak || 0);
+                var rpmStreakAt = Number(b.rpmStreakAt || 0);
+                var rpmStreak = (Number(b.rpmStreak || 0) > 0 && (now - rpmStreakAt) < LLM_STREAK_TTL_MS) ? Number(b.rpmStreak) : 0;
                 if (recent.length > 0 || coolUntil > 0 || rpmStreak > 0) {
                     state.buckets[bKey] = {
                         ts: recent,
                         lastAt: recent.length > 0 ? recent[recent.length - 1] : (Number(b.lastAt) || 0),
                         coolUntil: coolUntil,
                         coolReason: coolUntil > 0 ? String(b.coolReason || "") : "",
-                        rpmStreak: rpmStreak
+                        rpmStreak: rpmStreak,
+                        rpmStreakAt: rpmStreak > 0 ? rpmStreakAt : 0
                     };
                 }
             }
@@ -906,10 +996,15 @@ function llmSaveState(state) {
             for (var om in state.modelOverload) {
                 if (!state.modelOverload.hasOwnProperty(om)) continue;
                 var ov = state.modelOverload[om];
-                if (ov && (Number(ov.until || 0) > now || Number(ov.streak || 0) > 0)) {
+                if (!ov) continue;
+                var ovUntil = Number(ov.until || 0) > now ? Number(ov.until) : 0;
+                var ovStreakAt = Number(ov.streakAt || 0);
+                var ovStreak = (Number(ov.streak || 0) > 0 && (now - ovStreakAt) < LLM_STREAK_TTL_MS) ? Number(ov.streak) : 0;
+                if (ovUntil > 0 || ovStreak > 0) {
                     compact.modelOverload[om] = {
-                        streak: Number(ov.streak || 0),
-                        until: Number(ov.until || 0) > now ? Number(ov.until) : 0
+                        streak: ovStreak,
+                        streakAt: ovStreak > 0 ? ovStreakAt : 0,
+                        until: ovUntil
                     };
                 }
             }
@@ -925,14 +1020,16 @@ function llmSaveState(state) {
                 }
             }
             var coolUntil = b.coolUntil && Number(b.coolUntil) > now ? Number(b.coolUntil) : 0;
-            var rpmStreak = Number(b.rpmStreak || 0);
+            var rpmStreakAt = Number(b.rpmStreakAt || 0);
+            var rpmStreak = (Number(b.rpmStreak || 0) > 0 && (now - rpmStreakAt) < LLM_STREAK_TTL_MS) ? Number(b.rpmStreak) : 0;
             if (recent.length > 0 || coolUntil > 0 || rpmStreak > 0) {
                 compact.buckets[bKey] = {
                     ts: recent,
                     lastAt: recent.length > 0 ? recent[recent.length - 1] : (Number(b.lastAt) || 0),
                     coolUntil: coolUntil,
                     coolReason: coolUntil > 0 ? String(b.coolReason || "") : "",
-                    rpmStreak: rpmStreak
+                    rpmStreak: rpmStreak,
+                    rpmStreakAt: rpmStreak > 0 ? rpmStreakAt : 0
                 };
             }
         }
@@ -1327,13 +1424,16 @@ function llmGetCandidateModels(requestSpec) {
     return models;
 }
 
-function llmRequest(apiKeys, requestSpec, timeout) {
+function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
     if (!Array.isArray(apiKeys) || apiKeys.length === 0) {
         return { text: "", finishReason: "", error: "Không có Gemini API key khả dụng", keyIndex: -1, modelUsed: "" };
     }
 
     var now = new Date().getTime();
-    var deadline = now + LLM_MAX_WALL_MS;
+    var wallCap = now + LLM_MAX_WALL_MS;
+    var deadline = (deadlineMs && Number(deadlineMs) > 0)
+        ? Math.min(wallCap, Number(deadlineMs))
+        : (timeout ? Math.min(wallCap, now + Math.max(timeout + 15000, 35000)) : wallCap);
     var state = llmLoadState(now);
     var bookId = requestSpec && requestSpec._bookId ? requestSpec._bookId : "";
     var bookSlot = bookId || "_global";
@@ -1346,6 +1446,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
     var totalServerErrors = 0;
     var totalAttempts = 0;
     var soonestWaitSec = 0;
+    var pendingErrCounts = {};
 
     for (var mIdx = 0; mIdx < candidateModels.length; mIdx++) {
         var loopNow = new Date().getTime();
@@ -1390,6 +1491,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
         var modelServerErrors = 0;
         var modelNetworkErrors = 0;
         var quotaRotations = 0;
+        var modelLimitZeroHits = 0;
 
         for (var i = 0; i < queue.length; i++) {
             var remainingMs = deadline - new Date().getTime();
@@ -1407,7 +1509,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
             bucket.lastAt = reqTime;
             state.buckets[item.bKey] = bucket;
             if (!stickyMode) state.cursor = (keyIndex + 1) % apiKeys.length;
-            llmSaveState(state);
+            if (totalAttempts === 1) llmSaveState(state);
 
             var hasFallbackModel = mIdx < candidateModels.length - 1;
             var perAttemptCap = hasFallbackModel ? Math.min(timeout || 40000, 38000) : (timeout || 50000);
@@ -1435,12 +1537,32 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                 if (hasFallbackModel && (catchTime - reqTime) >= 18000 && (deadline - catchTime) >= 15000) {
                     bucket.coolUntil = catchTime + 60000;
                     bucket.coolReason = "timeout";
+                    if (!state.modelOverload) state.modelOverload = {};
+                    var curOvCatch = state.modelOverload[apiModel] || { streak: 0, streakAt: 0, until: 0 };
+                    if (curOvCatch.streakAt && (catchTime - Number(curOvCatch.streakAt)) >= LLM_STREAK_TTL_MS) {
+                        curOvCatch.streak = 0;
+                    }
+                    curOvCatch.streak = Number(curOvCatch.streak || 0) + 1;
+                    curOvCatch.streakAt = catchTime;
+                    if (curOvCatch.streak >= 2 || (catchTime - reqTime) >= 25000) {
+                        curOvCatch.until = catchTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
+                    }
+                    state.modelOverload[apiModel] = curOvCatch;
                     llmSaveState(state);
+                    if (apiModel.indexOf("flash-lite") < 0) {
+                        for (var cfIdx = mIdx + 1; cfIdx < candidateModels.length; cfIdx++) {
+                            if (candidateModels[cfIdx].indexOf("flash-lite") >= 0) {
+                                mIdx = cfIdx - 1;
+                                break;
+                            }
+                        }
+                    }
                     break;
                 }
                 if (modelNetworkErrors >= LLM_MAX_NETWORK_RETRIES || totalNetworkErrors >= LLM_MAX_TOTAL_NETWORK_RETRIES) {
                     llmSaveState(state);
                     if (hasFallbackModel && totalNetworkErrors < LLM_MAX_TOTAL_NETWORK_RETRIES && (deadline - catchTime) >= 15000) break;
+                    llmFlushDailyUsageErrors(pendingErrCounts, catchTime);
                     return { text: "", finishReason: "", error: lastError, keyIndex: -1, modelUsed: apiModel };
                 }
                 continue;
@@ -1458,7 +1580,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
             try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
             if (!response.ok) {
-                llmRecordDailyUsage(apiModel, false, respTime);
+                pendingErrCounts[apiModel] = (pendingErrCounts[apiModel] || 0) + 1;
                 var errInfo = llmClassifyError(response.status, rawText, data, respTime);
                 var gemRespSec = Math.round((respTime - reqTime) / 1000);
                 lastError = "Gemini [" + apiModel + "] HTTP " + response.status + " (" + gemRespSec + "s, key #" + (keyIndex + 1) + "): " + errInfo.message;
@@ -1478,11 +1600,16 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                     if (totalAttempts > 0) totalAttempts--;
                     llmSaveState(state);
                 } else if (errInfo.kind === "rpm") {
+                    if (bucket.rpmStreakAt && (respTime - Number(bucket.rpmStreakAt)) >= LLM_STREAK_TTL_MS) {
+                        bucket.rpmStreak = 0;
+                    }
                     bucket.rpmStreak = Number(bucket.rpmStreak || 0) + 1;
+                    bucket.rpmStreakAt = respTime;
                     if (bucket.rpmStreak >= 2) {
                         bucket.coolUntil = llmNextPacificMidnightMs(respTime);
                         bucket.coolReason = "rpd";
                         bucket.rpmStreak = 0;
+                        bucket.rpmStreakAt = 0;
                     } else {
                         bucket.coolUntil = respTime + llmParseRetryDelayMs(response, rawText, LLM_COOLDOWN_RPM_MS);
                         bucket.coolReason = "rpm";
@@ -1492,16 +1619,23 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                         if (modelAttempts > 0) modelAttempts--;
                         if (totalAttempts > 0) totalAttempts--;
                     }
-                    if (quotaRotations % 5 === 1) llmSaveState(state);
+                    if (quotaRotations % 10 === 1) llmSaveState(state);
                 } else if (errInfo.kind === "rpd" || errInfo.kind === "limit_zero") {
                     bucket.coolUntil = errInfo.cooldownUntil;
                     bucket.coolReason = errInfo.kind;
+                    if (errInfo.kind === "limit_zero") {
+                        modelLimitZeroHits++;
+                        if (modelLimitZeroHits >= 3 && mIdx < candidateModels.length - 1) {
+                            llmSaveState(state);
+                            break;
+                        }
+                    }
                     if ((respTime - reqTime) < 8000 && quotaRotations < maxQuotaRotationsPerModel) {
                         quotaRotations++;
                         if (modelAttempts > 0) modelAttempts--;
                         if (totalAttempts > 0) totalAttempts--;
                     }
-                    if (quotaRotations % 5 === 1) llmSaveState(state);
+                    if (quotaRotations % 10 === 1) llmSaveState(state);
                 } else if (errInfo.cooldownUntil > 0) {
                     bucket.coolUntil = errInfo.cooldownUntil;
                     bucket.coolReason = errInfo.kind;
@@ -1520,19 +1654,21 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                     if (state.stickyByBook[bookSlot] === item.fp) {
                         delete state.stickyByBook[bookSlot];
                     }
-                    // HTTP 504/408: nếu đang ở model chậm (4-hydrogen/3.8-flash/3.6-flash) -> nhảy thẳng sang flash-lite để kịp ngân sách; tránh 2 lần 504 liên tiếp
+                    // HTTP 504/408: bật circuit breaker 10 phút; nếu đang ở model chậm -> nhảy thẳng sang flash-lite
                     if (response.status === 504 || response.status === 408) {
                         bucket.coolUntil = respTime + 60000;
                         bucket.coolReason = "timeout";
-                        if (apiModel.indexOf("flash-lite") < 0) {
-                            if (!state.modelOverload) state.modelOverload = {};
-                            var curOv = state.modelOverload[apiModel] || { streak: 0, until: 0 };
-                            curOv.streak = Number(curOv.streak || 0) + 1;
-                            if (curOv.streak >= 2 || (respTime - reqTime) >= 25000) {
-                                curOv.until = respTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
-                            }
-                            state.modelOverload[apiModel] = curOv;
+                        if (!state.modelOverload) state.modelOverload = {};
+                        var curOv = state.modelOverload[apiModel] || { streak: 0, streakAt: 0, until: 0 };
+                        if (curOv.streakAt && (respTime - Number(curOv.streakAt)) >= LLM_STREAK_TTL_MS) {
+                            curOv.streak = 0;
                         }
+                        curOv.streak = Number(curOv.streak || 0) + 1;
+                        curOv.streakAt = respTime;
+                        if (curOv.streak >= 2 || (respTime - reqTime) >= 25000) {
+                            curOv.until = respTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
+                        }
+                        state.modelOverload[apiModel] = curOv;
                         llmSaveState(state);
                         if (hasFallbackModel && leftMs >= 12000 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                             if (apiModel.indexOf("flash-lite") < 0) {
@@ -1548,6 +1684,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                         if (!hasFallbackModel && modelServerErrors < LLM_MAX_SERVER_RETRIES && leftMs >= 12000) {
                             continue;
                         }
+                        llmFlushDailyUsageErrors(pendingErrCounts, respTime);
                         return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
                     }
                     if (modelServerErrors >= LLM_MAX_SERVER_RETRIES) {
@@ -1555,6 +1692,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                         if (mIdx < candidateModels.length - 1 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                             break; // Trượt sang model dự phòng khi model hiện tại quá tải 500/502/503
                         }
+                        llmFlushDailyUsageErrors(pendingErrCounts, respTime);
                         return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
                     }
                 }
@@ -1565,6 +1703,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                 if (errInfo.rotate) continue;
 
                 llmSaveState(state);
+                llmFlushDailyUsageErrors(pendingErrCounts, respTime);
                 return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
             }
 
@@ -1577,18 +1716,21 @@ function llmRequest(apiKeys, requestSpec, timeout) {
                 if (mIdx < candidateModels.length - 1 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                     break;
                 }
+                llmFlushDailyUsageErrors(pendingErrCounts, respTime);
                 return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
             }
 
             bucket.coolUntil = 0;
             bucket.coolReason = "";
             bucket.rpmStreak = 0;
+            bucket.rpmStreakAt = 0;
             delete state.authDead[item.fp];
             if (state.modelOverload && state.modelOverload[apiModel]) {
                 delete state.modelOverload[apiModel];
             }
             state.stickyByBook[bookSlot] = item.fp;
             llmSaveState(state);
+            llmFlushDailyUsageErrors(pendingErrCounts, respTime);
             llmRecordDailyUsage(apiModel, true, respTime);
 
             var parsed = llmExtractGeminiOutput(data);
@@ -1603,6 +1745,7 @@ function llmRequest(apiKeys, requestSpec, timeout) {
     }
 
     llmSaveState(state);
+    llmFlushDailyUsageErrors(pendingErrCounts, new Date().getTime());
     return {
         text: "",
         finishReason: "",

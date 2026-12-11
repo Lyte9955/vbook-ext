@@ -17,7 +17,7 @@ function captureCleanText(value) {
 function capturePickChapterText(chapterData) {
     if (!chapterData || !chapterData.content) return { text: "", isVietnamese: false };
     var c = chapterData.content;
-    if (typeof c === "string") {
+    if (typeof c === "string" || (typeof c === "object" && c !== null && typeof c.raw === "undefined" && typeof c[""] === "undefined" && typeof c.vi === "undefined" && typeof c.translated === "undefined" && typeof c.charAt === "function")) {
         var cleanStr = captureCleanText(c);
         return { text: cleanStr, isVietnamese: translationLooksVietnamese(cleanStr) };
     }
@@ -46,11 +46,11 @@ function capturePickChapterText(chapterData) {
 
 function captureBuildHeadTailSample(text) {
     var full = String(text || "").trim();
-    if (full.length <= 10000) return full;
-    // Ghép 4.000 ký tự đầu + 6.000 ký tự cuối để AI luôn thấy trọn vẹn diễn biến kết chương
-    return full.substring(0, 4000).trim() +
+    if (full.length <= 3500) return full;
+    // Ghép 1.200 ký tự đầu + 2.300 ký tự cuối để AI thấy trọn vẹn bối cảnh & kết chương
+    return full.substring(0, 1200).trim() +
         "\n\n[...lược phần giữa chương...]\n\n" +
-        full.substring(full.length - 6000).trim();
+        full.substring(full.length - 2300).trim();
 }
 
 function execute() {
@@ -111,7 +111,7 @@ function execute() {
             engineUsed = "Gemini (dự phòng sau lỗi DeepSeek)";
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId }),
+                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
                 45000
             );
         }
@@ -140,6 +140,7 @@ function execute() {
         localStorage.removeItem(LLM_STORY_STATE_PREFIX + bookId);
         localStorage.removeItem(LLM_CONTEXT_BRIDGE_PREFIX + bookId);
         localStorage.removeItem(LLM_DS_SYNC_COUNT_PREFIX + bookId);
+        localStorage.removeItem(LLM_CTX_TICK_PREFIX + bookId);
     } catch (eRm) {}
 
     llmSaveStoryState(bookId, nextState);

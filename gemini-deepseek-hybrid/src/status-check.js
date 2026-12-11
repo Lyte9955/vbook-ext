@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v46");
+        lines.push("Phiên bản extension: v47");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -140,6 +140,10 @@ function execute() {
                     }
                 } catch (eQp) {}
                 if (qtPendingCnt > 0) lines.push("Từ mới đang chờ xuất hiện lại trước khi ghi QT: " + qtPendingCnt);
+                try {
+                    var memCount = localDatabase.count(bid, "translation_memory");
+                    lines.push("Bộ nhớ dịch (translation_memory): " + memCount + " mục" + (memCount > 2000 ? " (vượt 2000 — nên giữ gọn)" : ""));
+                } catch (eMc) {}
             }
         } catch (eBook) {}
 
