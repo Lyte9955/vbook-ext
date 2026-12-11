@@ -217,19 +217,20 @@ function analysisRequest(apiKeys, chapter, text, blockIndex, blockCount, memoryC
 
     var result;
     var useDs = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && llmReadBoolConfig("deepseek_context_engine", false);
+    var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, apiKeys) : LLM_ANALYSIS_MODEL;
     if (useDs) {
         result = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true }, 65000);
         if ((result.error || !result.text) && apiKeys.length > 0) {
             result = llmRequest(
                 apiKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "" }),
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL" }),
                 65000
             );
         }
     } else {
         result = llmRequest(
             apiKeys,
-            llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "" }),
+            llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL" }),
             65000
         );
     }
@@ -362,6 +363,17 @@ function analysisBuildMemoryContext(memory, text) {
     return lines.join("\n");
 }
 
+function analysisCopyPlainMap(dict) {
+    var out = {};
+    if (!dict) return out;
+    for (var k in dict) {
+        if (Object.prototype.hasOwnProperty.call(dict, k)) {
+            out[String(k)] = dict[k];
+        }
+    }
+    return out;
+}
+
 function analysisSyncToQt(items, chinese, isViTarget, bookId) {
     if (!chinese || !isViTarget) return;
     if (analysisReadConfig("sync_memory_to_qt", "true") !== "true") return;
@@ -374,8 +386,8 @@ function analysisSyncToQt(items, chinese, isViTarget, bookId) {
     var allowTermSync = analysisReadConfig("sync_term_to_qt", "false") === "true";
     var qtNames = {};
     var qtVp = {};
-    try { qtNames = localBook.getQtNames() || {}; } catch (eN) {}
-    try { qtVp = localBook.getQtVietPhrases() || {}; } catch (eV) {}
+    try { qtNames = analysisCopyPlainMap(localBook.getQtNames()); } catch (eN) {}
+    try { qtVp = analysisCopyPlainMap(localBook.getQtVietPhrases()); } catch (eV) {}
 
     var pending = null;
     var pendingChanged = false;

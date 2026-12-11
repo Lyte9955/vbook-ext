@@ -120,9 +120,8 @@ function translationDefaultStyleDefinitions() {
             id: "do-thi",
             name: "Đô thị",
             description: "Đời sống hiện đại, công sở, gia đình và xã hội",
-            rule: "THỂ LOẠI ĐÔ THỊ HIỆN ĐẠI:\n" +
-                "- Dùng tiếng Việt hiện đại, gãy gọn, mạch lạc; nhưng KHÓA CỨNG TA - NGƯƠI cho đại từ nhân xưng đối thoại để tránh sai giới tính và vai vế.\n" +
-                "- Ngôi kể dùng hắn/y/gã/cô (cấm anh ấy/anh ta/cô ấy/cậu ta); đối thoại khóa cứng ta - ngươi (hoặc ta - ngài khi tôn kính), giữ danh xưng [Họ/Tên + chức vị] viết thường hậu tố (Lâm ca, Trương đội, Vương tổng), cấm tuyệt đối tôi/tớ/cậu/anh-em/chú-cháu/tao-mày.\n" +
+            rule: "PHONG CÁCH ĐÔ THỊ HIỆN ĐẠI:\n" +
+                "- Dùng tiếng Việt hiện đại, gãy gọn, mạch lạc; tuân thủ tuyệt đối <hard_pronoun_lock> ở cuối.\n" +
                 "- Giữ đúng chức vụ, công ty, trường học, bệnh viện, pháp luật, mạng xã hội, thương hiệu, tiền tệ và địa danh Trung Quốc; không Việt hóa bối cảnh hay tự nâng hạ địa vị nhân vật.\n" +
                 "- Hội thoại gãy gọn, phù hợp tính cách và nghề nghiệp; thể hiện sắc thái gần gũi, xa cách hoặc đối đầu qua giọng điệu và danh xưng mà không đổi đại từ khóa cứng.\n" +
                 "- Loại dấu vết dịch máy và cấu trúc tiếng Trung nhưng không rút mất dữ kiện, hàm ý xã hội hay sắc thái mỉa mai."
@@ -156,7 +155,7 @@ function translationDefaultStyleDefinitions() {
             rule: "THỂ LOẠI NGÔN TÌNH HIỆN ĐẠI:\n" +
                 "- Văn phong mềm, giàu cảm xúc vừa đủ nhưng không sến và không hoa mỹ hơn nguyên tác. Giữ nguyên nội tâm, tính cách, khoảng cách và những cảm xúc chưa nói thành lời.\n" +
                 "- Theo dõi đúng từng giai đoạn quan hệ: xa lạ, quen biết, thân thiết, rung động, yêu, xung đột, xa cách, hòa giải. Không biến thiện cảm thành tình yêu, khó chịu thành ghen hoặc quan tâm thành chiếm hữu.\n" +
-                "- KHÓA CỨNG TA - NGƯƠI: ngôi kể dùng hắn/cô (cấm anh ấy/cô ấy/anh ta/cô ta); đối thoại khóa cứng ta - ngươi (và ta - ngài khi tôn kính), giữ danh xưng Trung ngữ (Lâm ca, Vương tổng), cấm tự đổi sang tôi/tớ/cậu/anh-em/chú-cháu/tao-mày. Không mặc định tổng tài là ông già, nam chính là bá đạo hoặc nữ chính là yếu đuối.\n" +
+                "- Không mặc định tổng tài là ông già, nam chính là bá đạo hoặc nữ chính là yếu đuối.\n" +
                 "- Giữ mọi chi tiết tạo chemistry đã có như ánh mắt, im lặng, cử chỉ, khoảng cách và cách gọi tên, nhưng không tự thêm thân mật, tình dục hay lời tán tỉnh.\n" +
                 "- Chức vụ, gia đình, hào môn, công sở, thương hiệu, mạng xã hội, địa danh và tiền tệ phải đúng và nhất quán."
         },
@@ -202,7 +201,7 @@ function translationDefaultStyleDefinitions() {
                 "- Phân biệt thế giới thật, không gian trung chuyển, phó bản, hồi ức, mô phỏng và ảo giác; giữ rõ người chơi, NPC, quái vật, hệ thống và vai trò bí mật.\n" +
                 "- Duy trì trình tự thời gian, vị trí nhân vật, tài nguyên còn lại và quan hệ nhân quả của lựa chọn. Không bỏ chi tiết nhỏ có thể là manh mối sống còn.\n" +
                 "- Giao diện, bảng trạng thái và thông báo trình bày gọn, nhất quán; bảo toàn số liệu, ký hiệu, cấp bậc và placeholder.\n" +
-                "- Nhịp nhanh ở cảnh truy đuổi/chiến đấu, chậm và rõ ở đoạn suy luận quy tắc; không tự tăng sự thông minh hoặc ngu ngốc của nhân vật để làm câu chuyện hợp lý hơn.\n- KHÓA XƯNG HÔ TIỂU THUYẾT MẠNG TRUNG QUỐC (BẮT BUỘC):\n  + Ngôi kể thứ ba: nam dùng thống nhất hắn (hoặc y/gã/lão tùy sắc thái), nữ dùng cô (hoặc nàng/ả). CẤM dùng anh ấy, anh ta, cậu ấy, cậu ta, cô ấy, cô ta, ông ấy, anh chàng, cô nàng.\n  + Đối thoại (KHÓA CỨNG TA - NGƯƠI): Mọi 我/你 đều dịch thống nhất là ta - ngươi (và ta - ngài khi tôn kính). CẤM TUYỆT ĐỐI tự ý đổi sang đại từ Việt Nam (tôi, tớ, cậu, anh/em, chị/em, chú/cháu, bác/cháu, tao/mày, em/thầy) để không bao giờ sai giới tính hay vai vế.\n  + Danh xưng: giữ nguyên trật tự [Họ/Tên + hậu tố/chức vị] viết thường hậu tố (Lâm ca, Phùng lão sư, Trương đội, Vương tổng, Trần tỷ); không đảo thành anh Lâm, thầy Phùng, đội trưởng Trương.\n  + Duy trì nhất quán tuyệt đối xuyên suốt chương, không tự ý đổi đại từ."
+                "- Nhịp nhanh ở cảnh truy đuổi/chiến đấu, chậm và rõ ở đoạn suy luận quy tắc; không tự tăng sự thông minh hoặc ngu ngốc của nhân vật để làm câu chuyện hợp lý hơn."
         },
         {
             id: "game-he-thong",

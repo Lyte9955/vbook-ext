@@ -367,10 +367,55 @@ function llmBuildBody(model, systemPrompt, userText, options) {
     };
 }
 
-function llmPickAnalysisModel(primaryModel) {
+function llmCountReadyKeysForModel(apiKeys, apiModel, state, now) {
+    var ready = 0;
+    for (var i = 0; i < apiKeys.length; i++) {
+        var fp = llmKeyFingerprint(apiKeys[i]);
+        if (state.authDead && Number(state.authDead[fp] || 0) > now) continue;
+        var bKey = llmBucketKey(fp, apiModel);
+        var b = state.buckets ? state.buckets[bKey] : null;
+        if (b && Number(b.coolUntil || 0) > now) continue;
+        ready++;
+    }
+    return ready;
+}
+
+function llmPickAnalysisModel(primaryModel, apiKeys) {
     var norm = llmNormalizeModel(primaryModel);
-    if (norm === "gemini-3.5-flash-lite") return "gemini-3.1-flash-lite";
-    return LLM_ANALYSIS_MODEL;
+    var preferred = (norm === "gemini-3.5-flash-lite") ? "gemini-3.1-flash-lite" : LLM_ANALYSIS_MODEL;
+    var alt = (preferred === "gemini-3.1-flash-lite") ? "gemini-3.5-flash-lite" : "gemini-3.1-flash-lite";
+    if (Array.isArray(apiKeys) && apiKeys.length > 0) {
+        try {
+            var now = new Date().getTime();
+            var st = llmLoadState(now);
+            var prefDead = st.modelDead && Number(st.modelDead[preferred] || 0) > now;
+            var altDead = st.modelDead && Number(st.modelDead[alt] || 0) > now;
+            var prefOver = st.modelOverload && st.modelOverload[preferred] && Number(st.modelOverload[preferred].until || 0) > now;
+            var altOver = st.modelOverload && st.modelOverload[alt] && Number(st.modelOverload[alt].until || 0) > now;
+            var prefReady = llmCountReadyKeysForModel(apiKeys, preferred, st, now);
+            var altReady = llmCountReadyKeysForModel(apiKeys, alt, st, now);
+            if ((prefReady === 0 || prefOver || prefDead) && altReady > 0 && !altOver && !altDead) {
+                return alt;
+            }
+        } catch (e) {}
+    }
+    return preferred;
+}
+
+function llmSupportsThinkingDisable(endpoint, model) {
+    var ep = String(endpoint || "").toLowerCase();
+    var md = String(model || "").toLowerCase();
+    if (ep.indexOf("api.openai.com") >= 0 || ep.indexOf("api.groq.com") >= 0 ||
+        ep.indexOf("openrouter.ai") >= 0 || ep.indexOf("api.cerebras.ai") >= 0) {
+        return false;
+    }
+    if (ep.indexOf("gitapihub") >= 0 || ep.indexOf("bigmodel") >= 0 || ep.indexOf("volces") >= 0) {
+        return true;
+    }
+    if (md.indexOf("deepseek") >= 0 || md.indexOf("glm") >= 0 || md.indexOf("doubao") >= 0) {
+        return true;
+    }
+    return false;
 }
 
 // === DeepSeek (Gitapihub) Coordinator Engine ===
@@ -393,8 +438,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             { role: "user", content: String(userText || "") }
         ],
         max_tokens: Math.min(options.maxTokens || 2048, 8192),
-        stream: false,
-        thinking: { type: "disabled" }
+        stream: false
     };
     if (options.temperature !== undefined && !isNaN(options.temperature)) {
         body.temperature = options.temperature;
@@ -440,6 +484,11 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         if (reqTimeout < 8000) break;
 
         body.model = activeModel;
+        if (llmSupportsThinkingDisable(endpoint, activeModel)) {
+            body.thinking = { type: "disabled" };
+        } else {
+            delete body.thinking;
+        }
         var payload = JSON.stringify(body);
         var dsReqAt = new Date().getTime();
         triedCalls++;
@@ -578,6 +627,22 @@ function llmSaveStoryState(bookId, stateText) {
         if (/^(?:giữ nguyên|không có thay đổi|không có tình tiết mới|trạng thái (?:cũ|không đổi)|như cũ|chương này chỉ là lời tác giả)/i.test(cleaned)) return;
         var prev = String(localStorage.getItem(LLM_STORY_STATE_PREFIX + String(bookId)) || "").trim();
         if (prev.length >= 100 && cleaned.length < 50) return;
+        if (prev && /\[XƯNG HÔ\]/i.test(prev) && !/\[XƯNG HÔ\]/i.test(cleaned) && !/xưng hô\s*:/i.test(cleaned)) {
+            var addrIdx = prev.search(/\[XƯNG HÔ\]/i);
+            var prevAddr = addrIdx >= 0 ? prev.substring(addrIdx).trim() : "";
+            if (prevAddr.length > 260) {
+                var addrCut = prevAddr.lastIndexOf(" ", 260);
+                prevAddr = prevAddr.substring(0, addrCut > 160 ? addrCut : 260).trim();
+            }
+            if (prevAddr) {
+                if (cleaned.length + 1 + prevAddr.length > LLM_STORY_STATE_MAX_CHARS) {
+                    var maxBody = Math.max(120, LLM_STORY_STATE_MAX_CHARS - prevAddr.length - 1);
+                    var bodyCut = cleaned.lastIndexOf(" ", maxBody);
+                    cleaned = cleaned.substring(0, bodyCut > maxBody - 80 ? bodyCut : maxBody).trim();
+                }
+                cleaned = cleaned + "\n" + prevAddr;
+            }
+        }
         if (cleaned.length > LLM_STORY_STATE_MAX_CHARS) {
             var cut = cleaned.lastIndexOf(" ", LLM_STORY_STATE_MAX_CHARS);
             cleaned = cleaned.substring(0, cut > LLM_STORY_STATE_MAX_CHARS - 120 ? cut : LLM_STORY_STATE_MAX_CHARS).trim();
@@ -747,7 +812,7 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     try {
         var res;
         var reqTimeout = syncTimeoutMs || 25000;
-        var analysisModel = llmPickAnalysisModel(primaryModel);
+        var analysisModel = llmPickAnalysisModel(primaryModel, gemKeys);
         if (useDs) {
             res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, deadlineMs: deadlineMs }, reqTimeout);
             if ((res.error || !res.text) && gemKeys.length > 0) {

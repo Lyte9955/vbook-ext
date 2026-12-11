@@ -64,6 +64,35 @@ function execute(text, from, to, source, model, style) {
     var bookId = memoryContext.bookId || readCurrentBookId();
     var ecoMode = readBoolean("free_tier_eco_mode", true);
     var learnMemory = !ecoMode && memoryContext.enabled && readBoolean("auto_translation_memory", false);
+    var isLineAlignedToc = source === "tableOfContent" && text.indexOf("\n") >= 0;
+    var inputForModel = text;
+    var tocOriginalLines = null;
+    var usedQtPolish = false;
+    var qtDraftText = "";
+    var qtIncludeRaw = false;
+
+    if (!isLineAlignedToc && source === "chapterContent" && to === "vi" && isChineseSource(text, from) && readBoolean("qt_polish_mode", false)) {
+        var qtDraft = translateWithQt(text, from, to, source);
+        if (qtDraft) {
+            var origHan = Math.max(1, countChinese(text));
+            var qtHanRatio = countChinese(qtDraft) / origHan;
+            // Adaptive QT-Polish Gate: >25% sót Hán thì bỏ qua QT dịch thẳng nguyên văn; 8%-25% tự kèm nguyên văn
+            if (qtHanRatio <= 0.25) {
+                usedQtPolish = true;
+                qtDraftText = qtDraft;
+                qtIncludeRaw = readBoolean("qt_polish_include_raw", false) || qtHanRatio >= 0.08;
+                inputForModel = qtIncludeRaw
+                    ? ("<raw_chinese>\n" + text + "\n</raw_chinese>\n\n<qt_draft>\n" + qtDraft + "\n</qt_draft>")
+                    : qtDraft;
+            }
+        }
+    }
+
+    var isStandaloneBookPrompt = Boolean(customInstruction &&
+        (/^\s*<prompt[\s>]/i.test(customInstruction) || /<\/(?:prompt|role|instructions|constraints)>/i.test(customInstruction)));
+    var hasCustomSystemPrompt = Boolean(readConfig("system_prompt", ""));
+    var useDedicatedQtTemplate = usedQtPolish && !isStandaloneBookPrompt && !hasCustomSystemPrompt;
+
     var systemInstruction = buildInstruction(
         text,
         from,
@@ -71,7 +100,8 @@ function execute(text, from, to, source, model, style) {
         source,
         style,
         customInstruction,
-        memoryContext.prompt
+        memoryContext.prompt,
+        useDedicatedQtTemplate ? { enabled: true, includeRaw: qtIncludeRaw } : null
     );
     var contextSuffix = "";
     if (source === "chapterContent" && bookId) {
@@ -85,8 +115,6 @@ function execute(text, from, to, source, model, style) {
         }
         if (contextSuffix) systemInstruction += contextSuffix;
     }
-    var isStandaloneBookPrompt = Boolean(customInstruction &&
-        (/^\s*<prompt[\s>]/i.test(customInstruction) || /<\/(?:prompt|role|instructions|constraints)>/i.test(customInstruction)));
     var hardPronounTail = "";
     if (!isStandaloneBookPrompt && isChineseSource(text, from) && to === "vi") {
         if (source === "chapterContent") {
@@ -97,12 +125,6 @@ function execute(text, from, to, source, model, style) {
     }
     if (hardPronounTail) systemInstruction += hardPronounTail;
 
-    var isLineAlignedToc = source === "tableOfContent" && text.indexOf("\n") >= 0;
-    var inputForModel = text;
-    var tocOriginalLines = null;
-    var usedQtPolish = false;
-    var qtDraftText = "";
-
     if (isLineAlignedToc) {
         tocOriginalLines = text.replace(/\r\n/g, "\n").split("\n");
         var taggedLines = [];
@@ -111,22 +133,8 @@ function execute(text, from, to, source, model, style) {
         }
         inputForModel = taggedLines.join("\n");
         systemInstruction += "\n\nBẮT BUỘC GIỮ ĐÚNG ĐÁNH SỐ DÒNG: giữ nguyên tiền tố [L0], [L1], ... ở đầu mỗi dòng, không gộp dòng và không thêm/bớt dòng.";
-    } else if (source === "chapterContent" && to === "vi" && isChineseSource(text, from) && readBoolean("qt_polish_mode", false)) {
-        var qtDraft = translateWithQt(text, from, to, source);
-        if (qtDraft) {
-            var origHan = Math.max(1, countChinese(text));
-            var qtHanRatio = countChinese(qtDraft) / origHan;
-            // Adaptive QT-Polish Gate: >25% sót Hán thì bỏ qua QT dịch thẳng nguyên văn; 8%-25% tự kèm nguyên văn
-            if (qtHanRatio <= 0.25) {
-                usedQtPolish = true;
-                qtDraftText = qtDraft;
-                var includeRaw = readBoolean("qt_polish_include_raw", false) || qtHanRatio >= 0.08;
-                systemInstruction = buildQtPolishInstruction(systemInstruction, includeRaw, Boolean(hardPronounTail));
-                inputForModel = includeRaw
-                    ? ("<raw_chinese>\n" + text + "\n</raw_chinese>\n\n<qt_draft>\n" + qtDraft + "\n</qt_draft>")
-                    : qtDraft;
-            }
-        }
+    } else if (usedQtPolish && !useDedicatedQtTemplate) {
+        systemInstruction = buildQtPolishInstruction(systemInstruction, qtIncludeRaw, Boolean(hardPronounTail));
     }
 
     var result = requestTranslation(apiKeys, model, systemInstruction, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, 55000, text, chapterDeadlineMs, false);
@@ -180,23 +188,55 @@ function execute(text, from, to, source, model, style) {
         }
     }
 
-    // 1b. Kiểm tra lọt đại từ tiếng Việt bị cấm sau khi dịch (chỉ retry 1 lần nếu lọt >= 3 lần và còn thời gian)
+    // 1b. Kiểm tra lọt đại từ tiếng Việt bị cấm sau khi dịch (ưu tiên vá theo từng dòng vi phạm để tiết kiệm 85-90% token)
     if (hardPronounTail && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
         var leakCount = countForbiddenVietnamesePronouns(finalText);
         if (leakCount >= 3) {
             var elapsedBeforePronoun = new Date().getTime() - chapterStartMs;
             if (elapsedBeforePronoun <= CHAPTER_HARD_BUDGET_MS - 18000) {
-                var pRetryInst = systemInstruction +
-                    "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
-                    "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
                 var pTimeout = Math.max(15000, Math.min(45000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePronoun));
-                var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true);
-                if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
-                    var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
-                    if (retryLeaks < leakCount) {
-                        finalText = pRetry.text;
-                        if (typeof llmRecordError === "function") {
-                            llmRecordError("PRONOUN_FIX", "Đã dịch lại để sửa lọt đại từ (" + leakCount + " -> " + retryLeaks + ")");
+                var pLines = String(finalText).replace(/\r\n/g, "\n").split("\n");
+                var pLeakLines = 0;
+                var pLeakChars = 0;
+                for (var pli = 0; pli < pLines.length; pli++) {
+                    if (countForbiddenVietnamesePronouns(pLines[pli]) > 0) {
+                        pLeakLines++;
+                        pLeakChars += pLines[pli].length;
+                    }
+                }
+                if (pLines.length >= 3 && pLeakLines > 0 && pLeakLines <= 30 && pLeakChars <= finalText.length * 0.7) {
+                    var linePatch = repairLeakedPronounLines(
+                        model,
+                        apiKeys,
+                        finalText,
+                        to,
+                        memoryContext.enabled ? memoryContext.compactPrompt : "",
+                        maxOutputTokens,
+                        bookId,
+                        Math.min(25000, pTimeout),
+                        chapterDeadlineMs
+                    );
+                    if (linePatch && linePatch.text) {
+                        var patchLeaks = countForbiddenVietnamesePronouns(linePatch.text);
+                        if (patchLeaks < leakCount) {
+                            finalText = linePatch.text;
+                            if (typeof llmRecordError === "function") {
+                                llmRecordError("PRONOUN_FIX", "Đã vá " + pLeakLines + " dòng lọt đại từ (" + leakCount + " -> " + patchLeaks + ")");
+                            }
+                        }
+                    }
+                } else {
+                    var pRetryInst = systemInstruction +
+                        "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
+                        "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
+                    var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true);
+                    if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
+                        var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
+                        if (retryLeaks < leakCount) {
+                            finalText = pRetry.text;
+                            if (typeof llmRecordError === "function") {
+                                llmRecordError("PRONOUN_FIX", "Đã dịch lại để sửa lọt đại từ (" + leakCount + " -> " + retryLeaks + ")");
+                            }
                         }
                     }
                 }
@@ -745,13 +785,15 @@ function sanitizeTranslationOutput(text, original, to) {
     out = out.replace(/^\s*<(?:output|translation|result|response|qt_draft)[^>]*>\s*/i, "");
     out = out.replace(/\s*<\/(?:output|translation|result|response|qt_draft)>\s*$/i, "");
     out = out.replace(/<\/?qt_draft[^>]*>/gi, "");
-    // Xử lý ***in đậm + nghiêng*** -> bỏ dấu sao cho sạch TTS
-    out = out.replace(/\*\*\*([^\r\n*]+?)\*\*\*/g, "$1");
-    // Bỏ dấu sao kép **...** nhưng giữ nguyên ký hiệu che từ ** rời rạc trong thoại
-    out = out.replace(/\*\*(\S(?:(?!\*\*)[^\r\n])*?\S|\S)\*\*/g, "$1");
-    // Bỏ *in nghiêng* đơn nếu nguyên tác không dùng dấu * (tránh làm hỏng che từ s*x hoặc **)
-    if (String(original || "").indexOf("*") < 0) {
-        out = out.replace(/(^|[\s“"‘'(\[\u3010,;:.!?—\-])\*([^\s*](?:[^\r\n*]*?[^\s*])?)\*(?=$|[\s”"’')\]\u3011.,;:!?—\-])/g, "$1$2");
+    if (out.indexOf("*") >= 0) {
+        // Xử lý ***in đậm + nghiêng*** -> bỏ dấu sao cho sạch TTS
+        out = out.replace(/\*\*\*([^\r\n*]+?)\*\*\*/g, "$1");
+        // Bỏ dấu sao kép **...** nhưng giữ nguyên ký hiệu che từ ** rời rạc trong thoại
+        out = out.replace(/\*\*(\S(?:(?!\*\*)[^\r\n])*?\S|\S)\*\*/g, "$1");
+        // Bỏ *in nghiêng* đơn nếu nguyên tác không dùng dấu * (tránh làm hỏng che từ s*x hoặc **)
+        if (String(original || "").indexOf("*") < 0) {
+            out = out.replace(/(^|[\s“"‘'(\[\u3010,;:.!?—\-])\*([^\s*](?:[^\r\n*]*?[^\s*])?)\*(?=$|[\s”"’')\]\u3011.,;:!?—\-])/g, "$1$2");
+        }
     }
     // Bỏ tiêu đề Markdown (# ) ở đầu dòng nếu nguyên tác không dùng #
     if (String(original || "").indexOf("# ") < 0) {
@@ -1033,7 +1075,7 @@ function extractTranslationMemory(model, apiKeys, original, translated, from, to
         "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 6000);
 
     try {
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : model;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : model;
         var response = llmRequest(
             apiKeys,
             llmBuildBody(analysisModel, instruction, userText, { temperature: 0, maxTokens: 2048, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
@@ -1095,6 +1137,25 @@ function repairSmallChineseWithQt(draft, to, maxFragLen) {
     return repaired;
 }
 
+function filterCompactMemoryForFragments(compactPrompt, items) {
+    if (!compactPrompt || !Array.isArray(items) || items.length === 0) return "";
+    var haystack = "";
+    for (var i = 0; i < items.length; i++) {
+        haystack += " " + String(items[i].fragment || "") + " " + String(items[i].context || "");
+    }
+    var lines = String(compactPrompt).split("\n");
+    var kept = [];
+    for (var j = 0; j < lines.length; j++) {
+        var line = lines[j];
+        var eqIdx = line.indexOf("=");
+        if (eqIdx <= 0) continue;
+        var src = line.substring(0, eqIdx).trim();
+        if (src && haystack.indexOf(src) >= 0) kept.push(line);
+    }
+    if (kept.length === 0) return "";
+    return "BỘ NHỚ HIỆN CÓ (source=target):\n" + kept.join("\n");
+}
+
 function repairRemainingChinese(model, apiKeys, draft, to, memoryPrompt, maxOutputTokens, bookId, repairTimeoutMs, deadlineMs) {
     var previous = String(draft || "");
     var matches = previous.match(/[\u3400-\u9fff\uf900-\ufaff]+/g) || [];
@@ -1115,15 +1176,17 @@ function repairRemainingChinese(model, apiKeys, draft, to, memoryPrompt, maxOutp
 
     if (items.length === 0) return previous;
 
+    var filteredMemory = filterCompactMemoryForFragments(memoryPrompt, items);
     var replacements = translateChineseFragmentsOnce(
         model,
         apiKeys,
         items,
         to,
-        memoryPrompt,
+        filteredMemory,
         maxOutputTokens,
         bookId,
-        repairTimeoutMs
+        repairTimeoutMs,
+        deadlineMs
     );
     if (!replacements) return previous;
 
@@ -1178,7 +1241,7 @@ function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, 
         var useDs = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
         var reqBodyItems = JSON.stringify({ items: items });
         var reqTimeout = repairTimeoutMs || 30000;
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : LLM_ANALYSIS_MODEL;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
         if (useDs) {
             response = llmDeepSeekRequest(
                 instruction,
@@ -1301,7 +1364,7 @@ function readNumber(key, fallback, min, max) {
 }
 
 
-function buildInstruction(text, from, to, source, style, customInstruction, memoryPrompt) {
+function buildInstruction(text, from, to, source, style, customInstruction, memoryPrompt, qtPolishOpts) {
     var chineseSource = isChineseSource(text, from);
     var sourceLanguage = translationLanguageName(from);
     var targetLanguage = translationLanguageName(to);
@@ -1339,6 +1402,7 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
         return shortPrompt;
     }
 
+    var isQtTemplate = Boolean(qtPolishOpts && qtPolishOpts.enabled && !isStandaloneCustomPrompt);
     var template;
     if (isStandaloneCustomPrompt) {
         // Khi người dùng dán full XML prompt vào "Yêu cầu dịch riêng cho truyện":
@@ -1350,6 +1414,16 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
         if (memoryPrompt && template.indexOf("{memory_prompt}") < 0) {
             template += "\n\n<glossary>\n" + memoryPrompt + "\n</glossary>";
         }
+    } else if (isQtTemplate) {
+        template = "CHẾ ĐỘ BIÊN TẬP BẢN DỊCH THÔ QUICKTRANSLATOR (QT-POLISH):\n" +
+            (qtPolishOpts.includeRaw
+                ? "Đầu vào gồm <raw_chinese> (nguyên văn để đối chiếu câu tối nghĩa) và <qt_draft> (bản convert QuickTranslator/VietPhrase). "
+                : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. ") +
+            "Nhiệm vụ: viết lại toàn bộ thành văn xuôi tiếng Việt mượt mà, đọc lâu và nghe TTS êm tai.\n" +
+            "- Đảo lại trật tự ngữ pháp convert tiếng Trung sang tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết.\n" +
+            "- Giữ nhất quán tên nhân vật, địa danh, thuật ngữ từ bản QT (tên phương Tây dùng dạng phổ thông), dịch nốt chữ Hán còn sót, giữ nguyên bố cục đoạn, ngoặc thoại “...” và khung hệ thống 【...】/[...].\n\n" +
+            "{style_prompt}\n\n{custom_instruction}\n\n{memory_prompt}\n\n" +
+            "Chỉ trả về bản biên tập tiếng Việt hoàn chỉnh, không lặp lại thẻ <raw_chinese>/<qt_draft> và không giải thích.";
     } else {
         template = readConfig("system_prompt", translationDefaultSystemPrompt());
         // Bảo đảm không bao giờ mất bộ nhớ dịch nếu người dùng sửa system_prompt mà quên biến {memory_prompt}
@@ -1373,17 +1447,21 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
     }
     // Appended outside the editable template so customized system prompts get it too.
     if (translationSourceDiffers(text, from, to)) {
-        template += "\n\nBẮT BUỘC VỀ NGÔN NGỮ: mọi câu trong bản dịch phải viết bằng " + targetLanguage +
-            ", kể cả tiêu đề, lời tác giả, lời nhắn, quảng cáo, ghi chú và thông báo hệ thống. ";
-        if (chineseSource && !translationWritesHan(to)) {
-            template += "Không để sót bất kỳ chữ Hán nào; " +
-                (to === "vi"
-                    ? "tên riêng Trung Quốc chưa có trong bộ nhớ thì phiên âm Hán Việt, còn tên/từ mượn phương Tây dùng dạng phổ thông (Holmes, Cthulhu, sâm-panh, Tarot, sofa). "
-                    : "tên riêng chưa có trong bộ nhớ thì phiên âm theo quy ước phổ biến của " + targetLanguage + ". ");
+        if (isQtTemplate) {
+            template += "\n\nKhông để sót chữ Hán; không chèn nguyên văn hoặc chú thích trong ngoặc.";
         } else {
-            template += "Không để sót câu hoặc cụm từ nào bằng ngôn ngữ gốc. ";
+            template += "\n\nBẮT BUỘC VỀ NGÔN NGỮ: mọi câu trong bản dịch phải viết bằng " + targetLanguage +
+                ", kể cả tiêu đề, lời tác giả, lời nhắn, quảng cáo, ghi chú và thông báo hệ thống. ";
+            if (chineseSource && !translationWritesHan(to)) {
+                template += "Không để sót bất kỳ chữ Hán nào; " +
+                    (to === "vi"
+                        ? "tên riêng Trung Quốc chưa có trong bộ nhớ thì phiên âm Hán Việt. "
+                        : "tên riêng chưa có trong bộ nhớ thì phiên âm theo quy ước phổ biến của " + targetLanguage + ". ");
+            } else {
+                template += "Không để sót câu hoặc cụm từ nào bằng ngôn ngữ gốc. ";
+            }
+            template += "Không chèn nguyên văn hoặc chú thích trong ngoặc.";
         }
-        template += "Không chèn nguyên văn hoặc chú thích trong ngoặc.";
     }
     return String(template).replace(/\n{3,}/g, "\n\n").trim();
 }
@@ -1477,7 +1555,7 @@ function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPromp
     try {
         var response = null;
         var useDsRetry = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model) : LLM_ANALYSIS_MODEL;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
         if (useDsRetry) {
             response = llmDeepSeekRequest(
                 instruction,
@@ -1530,6 +1608,68 @@ function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPromp
 }
 
 
+function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOutputTokens, bookId, timeoutMs, deadlineMs) {
+    var outLines = String(draft || "").replace(/\r\n/g, "\n").split("\n");
+    var leakedItems = [];
+    for (var i = 0; i < outLines.length; i++) {
+        if (countForbiddenVietnamesePronouns(outLines[i]) <= 0) continue;
+        leakedItems.push({
+            id: String(i),
+            lineIndex: i,
+            text: outLines[i],
+            before: i > 0 ? outLines[i - 1] : "",
+            after: i + 1 < outLines.length ? outLines[i + 1] : ""
+        });
+    }
+    if (leakedItems.length === 0) return { text: draft, fixedCount: 0 };
+
+    var instruction = "Các dòng dưới đây bị lọt đại từ tiếng Việt bị cấm (tôi, tớ, cậu, anh ấy, cô ấy, chúng tôi, các bạn...). " +
+        "Hãy viết lại đúng trường text bằng tiếng Việt giữ nguyên nghĩa và mạch văn với before/after, nhưng thay sạch toàn bộ đại từ bị cấm theo <hard_pronoun_lock>. " +
+        "Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không Markdown): " +
+        '{"items":[{"id":"0","translation":"dòng đã sửa sạch đại từ"}]}.';
+    if (memoryPrompt) instruction += "\n\n" + memoryPrompt;
+    instruction += "\n\n" + buildCompactPronounLock();
+
+    var fixedCount = 0;
+    try {
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
+        var response = llmRequest(
+            apiKeys,
+            llmBuildBody(analysisModel, instruction, JSON.stringify({ items: leakedItems }), {
+                temperature: 0.1,
+                maxTokens: Math.min(maxOutputTokens || 4096, 4096),
+                json: true,
+                bookId: bookId,
+                thinkingLevel: "MINIMAL"
+            }),
+            timeoutMs || 25000,
+            deadlineMs
+        );
+        if (response && !response.error && response.text) {
+            var parsed = parseTranslationJson(stripCodeFence(response.text));
+            if (parsed && Array.isArray(parsed.items)) {
+                var repMap = {};
+                for (var p = 0; p < parsed.items.length; p++) {
+                    var it = parsed.items[p];
+                    if (it && it.id !== undefined && it.translation) {
+                        repMap[String(it.id)] = sanitizeTranslationOutput(String(it.translation), "", to);
+                    }
+                }
+                for (var r = 0; r < leakedItems.length; r++) {
+                    var item = leakedItems[r];
+                    var rep = repMap[item.id];
+                    if (rep && !containsChinese(rep) &&
+                        countForbiddenVietnamesePronouns(rep) < countForbiddenVietnamesePronouns(outLines[item.lineIndex])) {
+                        outLines[item.lineIndex] = rep;
+                        fixedCount++;
+                    }
+                }
+            }
+        }
+    } catch (e) {}
+    return { text: outLines.join("\n"), fixedCount: fixedCount };
+}
+
 function buildHardPronounLock() {
     return "<hard_pronoun_lock>\n" +
         "LUẬT TỐI THƯỢNG VỀ ĐẠI TỪ, DANH XƯNG & TỪ VỰNG (GHI ĐÈ MỌI CHỈ DẪN PHÍA TRÊN, KỂ CẢ STYLE, GLOSSARY VÀ STORY_STATE):\n" +
@@ -1537,7 +1677,7 @@ function buildHardPronounLock() {
         "   - 我 -> ta | 你 -> ngươi | 您 -> ngài\n" +
         "   - 我们/咱们 -> chúng ta | 你们 -> các ngươi | 您们 -> các ngài\n" +
         "   - 他 -> hắn (hoặc y/gã/lão) | 她 -> nàng hoặc cô | 他们/她们 -> bọn họ | 自己 -> bản thân/chính mình | 人家 -> người ta\n" +
-        "   (Chỉ giữ trẫm/thần/bổn cung/nô tỳ khi nguyên văn viết đúng chữ 朕/臣/本宫/奴婢; hễ là 我/你 bắt buộc dịch ta/ngươi.)\n" +
+        "   (Chỉ giữ trẫm/thần/bổn cung/nô tỳ/thuộc hạ/mạt tướng/thiếp thân/bần đạo/lão phu/bổn tọa/tại hạ khi nguyên văn viết đúng chữ 朕/臣/本宫/奴婢/属下/末将/妾身/贫道/老夫/本座/在下; hễ là 我/你 bắt buộc dịch ta/ngươi.)\n" +
         "2. TỪ CẤM TUYỆT ĐỐI (CẤM DÙNG LÀM ĐẠI TỪ NHÂN XƯNG):\n" +
         "   - Cấm ngôi 1 & 2: tôi, tớ, cậu, mình, bạn, anh/em/chị/con/cháu/chú/bác (làm đại từ), tao, mày, chúng tôi, chúng mình, tụi mình, bọn tôi, các bạn, bọn em.\n" +
         "   - Cấm ngôi 3: anh ấy, anh ta, cậu ấy, cậu ta, cô ấy, cô ta, chị ấy, chị ta, ông ấy, ông ta, bà ấy, bà ta, em ấy, em ta, anh chàng, cô nàng.\n" +

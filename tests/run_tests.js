@@ -927,6 +927,171 @@ test("31. v47: Book LRU evicts oldest book keys beyond 40 books", () => {
     return "LRU 40-book eviction OK";
 });
 
+test("32. v48: Line-level pronoun patch fixes only leaked lines via 3.1-flash-lite MINIMAL", () => {
+    const calls = [];
+    const draft10 = [
+        "1. Hắn bước vào đại sảnh.",
+        "2. Tôi thấy có gì đó không ổn.",
+        "3. Ngọn đèn trên trần khẽ rung.",
+        "4. Cậu có nghe thấy tiếng bước chân không?",
+        "5. Lâm Ngự khẽ gật đầu.",
+        "6. Anh ấy quay người nhìn về phía cửa.",
+        "7. Không khí bỗng trở nên lạnh lẽo.",
+        "8. Hắn rút thanh dao găm ra.",
+        "9. Mọi người đều nín thở chờ đợi.",
+        "10. Cánh cửa sắt từ từ mở ra."
+    ].join("\n");
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", free_tier_model_cascade: "false" },
+        {},
+        (url, opts) => {
+            const b = JSON.parse(opts.body);
+            calls.push({ url, body: b });
+            if (calls.length === 1) {
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: draft10 }] } }] }) };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: {
+                            parts: [{
+                                text: JSON.stringify({
+                                    items: [
+                                        { id: "1", translation: "2. Ta thấy có gì đó không ổn." },
+                                        { id: "3", translation: "4. Ngươi có nghe thấy tiếng bước chân không?" },
+                                        { id: "5", translation: "6. Hắn quay người nhìn về phía cửa." }
+                                    ]
+                                })
+                            }]
+                        }
+                    }]
+                })
+            };
+        }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("十行测试文本。\n".repeat(10), "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(calls.length, 2);
+    assert.ok(calls[1].url.includes("gemini-3.1-flash-lite"));
+    assert.strictEqual(calls[1].body.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    const sentItems = JSON.parse(calls[1].body.contents[0].parts[0].text).items;
+    assert.strictEqual(sentItems.length, 3, "Only 3 leaked lines should be sent");
+    assert.ok(res.data.includes("2. Ta thấy có gì đó không ổn."));
+    assert.ok(res.data.includes("1. Hắn bước vào đại sảnh."));
+    assert.strictEqual(ctx.countForbiddenVietnamesePronouns(res.data), 0);
+    return "Line-level pronoun patch 3/10 lines OK";
+});
+
+test("33. v48: Dedicated QT-Polish template deduplicates prompt & includes classical self-pronouns", () => {
+    let capturedSys = "";
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", qt_polish_mode: "true", qt_polish_include_raw: "false" },
+        {},
+        (url, opts) => {
+            capturedSys = JSON.parse(opts.body).systemInstruction.parts[0].text;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Thuộc hạ tham kiến bệ hạ." }] } }] }) };
+        },
+        { Qt: { translate: () => ({ translateText: "Thuộc hạ tham kiến bệ hạ." }) } }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("属下参见陛下。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "ngon-tinh-co-dai");
+    assert.strictEqual(res.ok, true);
+    assert.ok(!capturedSys.includes("Bạn là biên tập viên kiêm dịch giả văn học chuyên nghiệp"), "Should use dedicated QT-Polish template");
+    assert.ok(capturedSys.lastIndexOf("<hard_pronoun_lock>") > 0);
+    assert.ok(capturedSys.includes("属下") && capturedSys.includes("末将") && capturedSys.includes("妾身") && capturedSys.includes("在下"));
+    return "Dedicated QT-Polish + classical exceptions OK";
+});
+
+test("34. v48: Story State Drift Guard preserves [XƯNG HÔ] when new update drops it", () => {
+    const store = {};
+    const ctx = loadSandbox({ use_context_bridge: "true" }, store);
+    ctx.load("llm.js");
+    ctx.llmSaveStoryState("b_drift", "[BỐI CẢNH] Đang ở tông môn.\n[XƯNG HÔ] Lâm Ngự -> Phùng lão sư: ta - ngài.");
+    ctx.llmSaveStoryState("b_drift", "[BỐI CẢNH] Chương này chỉ có cảnh chiến đấu ác liệt trên đỉnh núi, không có lời thoại nào.");
+    const saved = ctx.llmLoadStoryState("b_drift");
+    assert.ok(saved.includes("[BỐI CẢNH] Chương này chỉ có cảnh chiến đấu"));
+    assert.ok(saved.includes("[XƯNG HÔ] Lâm Ngự -> Phùng lão sư: ta - ngài."), "Previous [XƯNG HÔ] must be preserved");
+    return "Story State Drift Guard OK";
+});
+
+test("35. v48: OpenAI-compatible rescue omits thinking field for OpenRouter/OpenAI, keeps it for Gitapihub", () => {
+    const bodies = [];
+    const ctx = loadSandbox(
+        { enable_deepseek: "true", deepseek_api_key_lines: "sk-1", deepseek_endpoint: "https://openrouter.ai/api/v1/chat/completions" },
+        {},
+        (url, opts) => {
+            bodies.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] }) };
+        }
+    );
+    ctx.load("llm.js");
+    const r1 = ctx.llmDeepSeekRequest("sys", "user", { model: "openai/gpt-4o-mini" }, 20000);
+    assert.strictEqual(r1.text, "OK");
+    assert.strictEqual(bodies[0].thinking, undefined, "OpenRouter must not receive thinking field");
+
+    const ctx2 = loadSandbox(
+        { enable_deepseek: "true", deepseek_api_key_lines: "sk-1", deepseek_endpoint: "https://api.gitapihub.com/v1/chat/completions" },
+        {},
+        (url, opts) => {
+            bodies.push(JSON.parse(opts.body));
+            return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] }) };
+        }
+    );
+    ctx2.load("llm.js");
+    ctx2.llmDeepSeekRequest("sys", "user", {}, 20000);
+    assert.deepStrictEqual(bodies[1].thinking, { type: "disabled" });
+    return "OpenAI-compatible rescue thinking toggle OK";
+});
+
+test("36. v48: Smart Pool Picker switches analysis model to 3.5-flash-lite when 3.1-flash-lite is all RPD", () => {
+    const now = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return ms !== undefined ? new RealDate(ms) : new RealDate(now); }
+    FakeDate.now = () => now;
+
+    const store = {};
+    const ctx = loadSandbox({}, store, null, { Date: FakeDate });
+    ctx.load("llm.js");
+    const fp = ctx.llmKeyFingerprint("k1");
+    const st = ctx.llmLoadState(now);
+    st.buckets[ctx.llmBucketKey(fp, "gemini-3.1-flash-lite")] = { ts: [], lastAt: now, coolUntil: now + 3600000, coolReason: "rpd", rpmStreak: 0, rpmStreakAt: 0 };
+    ctx.llmSaveState(st);
+
+    const picked = ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", ["k1"]);
+    assert.strictEqual(picked, "gemini-3.5-flash-lite", "Should fall back to 3.5-flash-lite when 3.1 is all RPD");
+    return "Smart Pool Picker OK";
+});
+
+test("37. v48: repairRemainingChinese threads deadlineMs and filters compact memory to fragments", () => {
+    let capturedPrompt = "";
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false" },
+        {},
+        (url, opts) => {
+            capturedPrompt = JSON.parse(opts.body).systemInstruction.parts[0].text;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ items: [{ id: "0", translation: "Thái Cổ Thần Quyết" }] }) }] } }] }) };
+        }
+    );
+    ctx.load("translate.js");
+    const mem = "BỘ NHỚ HIỆN CÓ (source=target):\n太古神诀=Thái Cổ Thần Quyết\n无关词=Từ Không Liên Quan";
+    const out = ctx.repairRemainingChinese("gemini-3.5-flash-lite", ["k1"], "Hắn tu luyện 太古神诀.", "vi", mem, 2048, "b1", 20000, Date.now() + 20000);
+    assert.ok(out.includes("Thái Cổ Thần Quyết"));
+    assert.ok(capturedPrompt.includes("太古神诀=Thái Cổ Thần Quyết"));
+    assert.ok(!capturedPrompt.includes("无关词=Từ Không Liên Quan"), "Unrelated memory entries should be filtered out");
+
+    // Expired deadline should not call fetch
+    let called = false;
+    const ctxExp = loadSandbox({ api_key_lines: "k1", enable_deepseek: "false" }, {}, () => { called = true; return { ok: true, status: 200, text: () => "{}" }; });
+    ctxExp.load("translate.js");
+    ctxExp.repairRemainingChinese("gemini-3.5-flash-lite", ["k1"], "Hắn tu luyện 太古神诀.", "vi", "", 2048, "b1", 20000, Date.now() - 1000);
+    assert.strictEqual(called, false, "Expired deadlineMs must skip fetch in repairRemainingChinese");
+    return "Filtered fragment memory + deadlineMs threading OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {
