@@ -104,22 +104,25 @@ function execute() {
     var userText = "NỘI DUNG CHƯƠNG (vị trí " + pos + "):\n" + sample;
     var res;
     var engineUsed = "";
-    if (hasDs) {
+    var useDs = hasDs && (llmReadBoolConfig("deepseek_context_engine", false) || gemKeys.length === 0);
+    if (useDs) {
         engineUsed = "DeepSeek";
         res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true }, 45000);
         if ((res.error || !res.text) && gemKeys.length > 0) {
-            engineUsed = "Gemini (dự phòng sau lỗi DeepSeek)";
+            var fbModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys) : LLM_ANALYSIS_MODEL;
+            engineUsed = "Gemini (" + fbModel + ", dự phòng)";
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+                llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
                 45000
             );
         }
     } else {
-        engineUsed = "Gemini";
+        var capModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys) : LLM_ANALYSIS_MODEL;
+        engineUsed = "Gemini (" + capModel + ")";
         res = llmRequest(
             gemKeys,
-            llmBuildBody(LLM_ANALYSIS_MODEL, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId }),
+            llmBuildBody(capModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
             45000
         );
     }
@@ -146,7 +149,7 @@ function execute() {
     llmSaveStoryState(bookId, nextState);
     if (picked.isVietnamese) {
         llmSaveContextBridge(bookId, picked.text, 40);
-    } else if (nextTail && nextTail.length >= 40) {
+    } else if (nextTail && nextTail.length >= 40 && !/[\u3400-\u9fff]/.test(nextTail)) {
         llmSaveContextBridge(bookId, nextTail, 40);
     }
 

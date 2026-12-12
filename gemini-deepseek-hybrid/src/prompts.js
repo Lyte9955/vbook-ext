@@ -482,16 +482,87 @@ function translationTermInText(text, term) {
 // A learned memory source must come from the original: Chinese terms when the source is
 // Chinese; otherwise a name-like term (capitalised, or in a caseless script) that appears
 // in the text and differs from its translation.
+var TRANSLATION_COMMON_ZH_STOPWORDS = {
+    "我们": 1, "你们": 1, "他们": 1, "她们": 1, "它们": 1, "咱们": 1, "自己": 1, "大家": 1, "众人": 1, "别人": 1, "人家": 1,
+    "少年": 1, "少女": 1, "青年": 1, "老者": 1, "老人": 1, "老头": 1, "老妪": 1, "男人": 1, "女人": 1, "男子": 1, "女子": 1,
+    "男孩": 1, "女孩": 1, "中年人": 1, "年轻人": 1, "老板": 1, "先生": 1, "小姐": 1, "夫人": 1, "女士": 1, "公子": 1, "少爷": 1,
+    "姑娘": 1, "大叔": 1, "大哥": 1, "大姐": 1, "小哥": 1, "美女": 1, "帅哥": 1, "老师": 1, "学生": 1, "同学": 1, "学长": 1,
+    "学姐": 1, "学弟": 1, "学妹": 1, "师父": 1, "师傅": 1, "师兄": 1, "师姐": 1, "师弟": 1, "师妹": 1, "前辈": 1, "晚辈": 1,
+    "长老": 1, "掌门": 1, "宗主": 1, "帮主": 1, "陛下": 1, "殿下": 1, "皇上": 1, "皇帝": 1, "皇后": 1, "太子": 1, "公主": 1,
+    "队长": 1, "院长": 1, "校长": 1, "局长": 1, "村长": 1, "医生": 1, "护士": 1, "警察": 1, "保安": 1, "司机": 1, "服务员": 1,
+    "玩家": 1, "宿主": 1, "系统": 1, "观众": 1, "网友": 1, "人类": 1, "怪物": 1, "诡异": 1, "副本": 1,
+    "房间": 1, "大厅": 1, "客厅": 1, "卧室": 1, "走廊": 1, "办公室": 1, "教室": 1, "学校": 1, "医院": 1, "酒店": 1, "世界": 1, "城市": 1
+};
+
 function translationIsMemoryTerm(term, target, text, chineseSource) {
     var source = String(term || "").trim();
-    if (!source || source === String(target || "").trim()) return false;
+    var tgt = String(target || "").trim();
+    if (!source || !tgt || source === tgt) return false;
     if (chineseSource) {
-        return source.length >= 2 && /[\u3400-\u9fff\uf900-\ufaff]/.test(source) && String(text || "").indexOf(source) >= 0;
+        if (source.length < 2 || source.length > 25) return false;
+        if (TRANSLATION_COMMON_ZH_STOPWORDS[source]) return false;
+        if (!/[\u3400-\u9fff\uf900-\ufaff]/.test(source)) return false;
+        if (/[，。！？；：、“”‘’"'【】（）()\[\]《》〈〉…—\r\n\t]/.test(source)) return false;
+        if (/[的了着过吗呢吧啊呀哦嘛]$/.test(source)) return false;
+        return String(text || "").indexOf(source) >= 0;
     }
     if (!translationTermInText(text, source)) return false;
     var first = source.charAt(0);
     if (/[0-9\s.,!?;:'"()\[\]{}\-_\/\\]/.test(first)) return false;
     return first !== first.toLowerCase() || first === first.toUpperCase();
+}
+
+var TRANSLATION_LOWER_HONORIFICS = {
+    "ca": 1, "tỷ": 1, "huynh": 1, "đệ": 1, "muội": 1, "thúc": 1, "thẩm": 1, "bá": 1, "dì": 1, "cô": 1,
+    "gia": 1, "nãi": 1, "tổng": 1, "sư": 1, "trưởng": 1, "đội": 1, "lão": 1, "tiểu": 1, "đại": 1
+};
+
+function translationCapWord(w) {
+    return w ? (w.charAt(0).toUpperCase() + w.substring(1)) : "";
+}
+
+function translationNormalizeEntityTarget(source, target, kind, chineseSource) {
+    var tgt = String(target || "").replace(/\s+/g, " ").trim();
+    var src = String(source || "").trim();
+    if (!tgt || !chineseSource) return tgt;
+    if (kind !== "character" && kind !== "place" && kind !== "organization") return tgt;
+
+    if (kind === "character" && /^[老小阿][\u3400-\u9fff]{1,2}$/.test(src)) {
+        var prefMatch = tgt.match(/^(lão|tiểu|a)\s+(.+)$/i);
+        if (prefMatch) {
+            var restWords = prefMatch[2].split(" ");
+            for (var rw = 0; rw < restWords.length; rw++) restWords[rw] = translationCapWord(restWords[rw]);
+            return prefMatch[1].toLowerCase() + " " + restWords.join(" ");
+        }
+    }
+
+    var suffixRe = /^(\S+(?:\s+\S+)?)\s+(học\s+trưởng|học\s+tỷ|học\s+đệ|học\s+muội|lão\s+sư|sư\s+huynh|sư\s+tỷ|sư\s+đệ|sư\s+muội|sư\s+phụ|sư\s+thúc|sư\s+bá|tiền\s+bối|đại\s+thúc|tiểu\s+ca|lão\s+gia|tiên\s+sinh|tiểu\s+thư|phu\s+nhân|công\s+tử|cô\s+nương|đại\s+nhân|đạo\s+trưởng|chưởng\s+môn|trưởng\s+lão|tông\s+chủ|bang\s+chủ|bác\s+sĩ|đạo\s+diễn|ca|tỷ|tổng|đội)$/i;
+    var sm = tgt.match(suffixRe);
+    if (sm && kind === "character") {
+        var nameParts = sm[1].split(" ");
+        for (var np = 0; np < nameParts.length; np++) nameParts[np] = translationCapWord(nameParts[np]);
+        return nameParts.join(" ") + " " + sm[2].toLowerCase();
+    }
+
+    if (kind === "character" && /^[\u3400-\u9fff]{2,4}$/.test(src) &&
+        !/[哥姐弟妹叔婶伯姨爷奶总师长队导董老公婆生人辈父傅主王帝皇后妃]$/.test(src)) {
+        var words = tgt.split(" ");
+        if (words.length >= 2 && words.length <= 4) {
+            var hasHon = false;
+            for (var hw = 1; hw < words.length; hw++) {
+                if (TRANSLATION_LOWER_HONORIFICS[words[hw].toLowerCase()]) hasHon = true;
+            }
+            if (!hasHon) {
+                for (var cw = 0; cw < words.length; cw++) words[cw] = translationCapWord(words[cw]);
+                return words.join(" ");
+            }
+        }
+    }
+
+    if (!/^(?:lão|tiểu|a)\s+/i.test(tgt)) {
+        tgt = translationCapWord(tgt);
+    }
+    return tgt;
 }
 
 var TRANSLATION_LANGUAGES_PREFIX = "memory_languages_";
@@ -503,6 +574,7 @@ function translationRememberLanguages(bookId, from, to) {
         var nextVal = JSON.stringify({ from: from || "auto", to: to });
         if (String(localStorage.getItem(key) || "") === nextVal) return;
         localStorage.setItem(key, nextVal);
+        if (typeof llmTouchBookStorage === "function") llmTouchBookStorage(bookId);
     } catch (e) {}
 }
 

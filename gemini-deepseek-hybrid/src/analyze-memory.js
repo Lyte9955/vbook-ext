@@ -205,7 +205,7 @@ function analysisRequest(apiKeys, chapter, text, blockIndex, blockCount, memoryC
         '"kind":"character|place|organization|term","aliases":["biệt danh đúng như nguyên văn"],' +
         '"gender":"male|female|unknown","role":"vai trò ngắn gọn",' +
         '"relationships":[{"with":"tên nguyên văn của người kia","type":"quan hệ",' +
-        '"addressTo":"nhân vật này gọi người kia","addressFrom":"người kia gọi nhân vật này"}],' +
+        '"addressTo":"danh xưng gọi người kia (vd: Lâm ca, học trưởng, sư phụ; không ghi đại từ tôi/cậu/anh/em)","addressFrom":"người kia gọi lại (không ghi đại từ tôi/cậu/anh/em)"}],' +
         '"note":"ghi chú ngắn cần cho các chương sau"}]}. ' +
         "source và aliases phải là chuỗi xuất hiện nguyên văn trong đoạn hoặc đã có trong bộ nhớ; target viết bằng " + targetName + ". " +
         "Không lấy đại từ, từ thông thường, câu dài, dữ liệu mơ hồ; tối đa " + ANALYSIS_MAX_ENTITIES + " mục.";
@@ -223,7 +223,7 @@ function analysisRequest(apiKeys, chapter, text, blockIndex, blockCount, memoryC
         if ((result.error || !result.text) && apiKeys.length > 0) {
             result = llmRequest(
                 apiKeys,
-                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL" }),
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true }),
                 65000
             );
         }
@@ -413,7 +413,7 @@ function analysisSyncToQt(items, chinese, isViTarget, bookId) {
         if (!isNameKind && (!allowTermSync || src.length < 3)) continue;
         try {
             if (typeof Qt !== "undefined" && Qt && typeof Qt.translate === "function") {
-                var qtRes = Qt.translate(src, "vi", { source: "chapterContent", first_capitalize: false });
+                var qtRes = Qt.translate(src, "vi", { convert_simplified: true, first_capitalize: false });
                 var qtOut = qtRes && qtRes.translateText ? String(qtRes.translateText).replace(/\s+/g, " ").trim() : "";
                 var wantOut = tgt.replace(/\s+/g, " ").trim();
                 if (qtOut && wantOut && (isNameKind ? (qtOut === wantOut) : (qtOut.toLowerCase() === wantOut.toLowerCase()))) continue;
@@ -455,6 +455,7 @@ function analysisSyncToQt(items, chinese, isViTarget, bookId) {
                 pending = pTrim;
             }
             localStorage.setItem(LLM_QT_PENDING_PREFIX + String(bookId), JSON.stringify(pending));
+            if (typeof llmTouchBookStorage === "function") llmTouchBookStorage(bookId);
         } catch (eSaveP) {}
     }
 }

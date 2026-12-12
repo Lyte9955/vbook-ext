@@ -191,7 +191,7 @@ function llmAddDeepSeekConfig(config) {
         mode: "toggle"
     };
     config[translationConfigKey("deepseek_model")] = {
-        title: "2.5. Model DeepSeek điều phối ngữ cảnh",
+        title: "2.5. Model DeepSeek mặc định (cứu hộ & ngữ cảnh)",
         subtitle: "Khuyên dùng deepseek-flash (nhanh và rẻ nhất)",
         "default": DS_DEFAULT_MODEL,
         mode: "input",
@@ -352,7 +352,8 @@ function llmBuildBody(model, systemPrompt, userText, options) {
     options = options || {};
     var normalized = llmNormalizeModel(model);
     var info = LLM_MODEL_INFO[normalized];
-    var customModel = llmReadConfig("custom_model", "");
+    var isDefaultBase = llmReadConfig("api_base_url", LLM_BASE_URL).replace(/\/+$/, "") === LLM_BASE_URL;
+    var customModel = (options.isAux && isDefaultBase) ? "" : llmReadConfig("custom_model", "");
     var apiModel = customModel || info.apiModel;
 
     return {
@@ -620,21 +621,24 @@ function llmLoadStoryState(bookId) {
 function llmSaveStoryState(bookId, stateText) {
     if (!bookId || !stateText || !llmReadBoolConfig("use_context_bridge", true)) return;
     try {
-        var cleaned = String(stateText).replace(/<[^>]+>/g, " ").replace(/\r\n/g, "\n").replace(/[ \t]{2,}/g, " ").trim();
+        var storyBanRe = /(?:^|[\s,;:(\-\/])(?:tôi|tớ|cậu|bạn|anh\s*-\s*em|em\s*-\s*anh|chị\s*-\s*em|chú\s*-\s*cháu|bác\s*-\s*cháu|con\s*-\s*mẹ|mẹ\s*-\s*con|anh\s+ấy|cô\s+ấy)(?=$|[\s,;:.!\?)\-\/])/i;
+        var cleaned = String(stateText).replace(/<\/?[a-zA-Z][^>\r\n]*>/g, " ").replace(/\r\n/g, "\n").replace(/[ \t]{2,}/g, " ").trim();
         // Chống ghi đè mù bởi chuỗi rác ngắn hoặc câu meta không có nội dung mới
         if (cleaned.length < 30) return;
         if (/^(?:\.{2,}|-{2,}|…+|n\/a|none|null|undefined|không có|chưa rõ|无变化|无更新|未变化)$/i.test(cleaned)) return;
         if (/^(?:giữ nguyên|không có thay đổi|không có tình tiết mới|trạng thái (?:cũ|không đổi)|như cũ|chương này chỉ là lời tác giả)/i.test(cleaned)) return;
         var prev = String(localStorage.getItem(LLM_STORY_STATE_PREFIX + String(bookId)) || "").trim();
         if (prev.length >= 100 && cleaned.length < 50) return;
-        if (prev && /\[XƯNG HÔ\]/i.test(prev) && !/\[XƯNG HÔ\]/i.test(cleaned) && !/xưng hô\s*:/i.test(cleaned)) {
+        if (prev && /\[XƯNG HÔ\]/i.test(prev) && !/xưng\s+hô/i.test(cleaned) && !/\[xung\s+ho\]/i.test(cleaned)) {
             var addrIdx = prev.search(/\[XƯNG HÔ\]/i);
             var prevAddr = addrIdx >= 0 ? prev.substring(addrIdx).trim() : "";
+            var nextSec = prevAddr.length > 9 ? prevAddr.substring(9).search(/\n\s*\[[^\r\n\]]{2,25}\]/) : -1;
+            if (nextSec >= 0) prevAddr = prevAddr.substring(0, nextSec + 9).trim();
             if (prevAddr.length > 260) {
                 var addrCut = prevAddr.lastIndexOf(" ", 260);
                 prevAddr = prevAddr.substring(0, addrCut > 160 ? addrCut : 260).trim();
             }
-            if (prevAddr) {
+            if (prevAddr && !storyBanRe.test(prevAddr)) {
                 if (cleaned.length + 1 + prevAddr.length > LLM_STORY_STATE_MAX_CHARS) {
                     var maxBody = Math.max(120, LLM_STORY_STATE_MAX_CHARS - prevAddr.length - 1);
                     var bodyCut = cleaned.lastIndexOf(" ", maxBody);
@@ -755,12 +759,6 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
         return { storyState: "", memory: [], mode: "off" };
     }
 
-    var useDs = llmHasDeepSeek() && llmReadBoolConfig("deepseek_context_engine", false);
-    var gemKeys = (Array.isArray(apiKeys) && apiKeys.length > 0) ? apiKeys : llmReadGeminiKeys();
-    if (!useDs && gemKeys.length === 0) {
-        return { storyState: "", memory: [], mode: "off" };
-    }
-
     var useBridge = llmReadBoolConfig("use_context_bridge", true);
     var intervalRaw = parseInt(llmReadConfig("deepseek_memory_interval", "4"), 10);
     var interval = isNaN(intervalRaw) || intervalRaw < 0 ? 4 : intervalRaw;
@@ -771,6 +769,7 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
         var rawTick = parseInt(String(localStorage.getItem(LLM_CTX_TICK_PREFIX + String(bookId)) || ""), 10);
         if (!isNaN(rawTick) && rawTick >= 0) tick = rawTick + 1;
         localStorage.setItem(LLM_CTX_TICK_PREFIX + String(bookId), String(tick));
+        llmTouchBookStorage(bookId);
     } catch (eTick) {}
 
     var count = llmPeekSyncCounter(bookId);
@@ -780,6 +779,12 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     }
     if (!includeMemory && ctxInterval > 1 && ((tick - 1) % ctxInterval) !== 0) {
         return { storyState: "", memory: [], mode: "skip" };
+    }
+
+    var useDs = llmReadBoolConfig("deepseek_context_engine", false) && llmHasDeepSeek();
+    var gemKeys = (Array.isArray(apiKeys) && apiKeys.length > 0) ? apiKeys : llmReadGeminiKeys();
+    if (!useDs && gemKeys.length === 0) {
+        return { storyState: "", memory: [], mode: "off" };
     }
 
     var prevState = llmLoadStoryState(bookId);
@@ -795,7 +800,7 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
         if (memoryPrompt) instruction += "\n\nBỘ NHỚ HIỆN CÓ:\n" + memoryPrompt;
         if (prevState) userText += "TRẠNG THÁI NGỮ CẢNH CŨ:\n" + prevState + "\n\n";
         userText += "NGUYÊN VĂN:\n" + String(original || "").substring(0, 6000) +
-            "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 6000);
+            "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 12000);
         maxTokens = 1536;
     } else {
         // Chế độ tiết kiệm ~50% input token: CHỈ gửi trích đầu+cuối bản dịch tiếng Việt để cập nhật mạch truyện & xưng hô
@@ -812,21 +817,22 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     try {
         var res;
         var reqTimeout = syncTimeoutMs || 25000;
-        var analysisModel = llmPickAnalysisModel(primaryModel, gemKeys);
         if (useDs) {
             res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, deadlineMs: deadlineMs }, reqTimeout);
             if ((res.error || !res.text) && gemKeys.length > 0) {
+                var fbModel = llmPickAnalysisModel(primaryModel, gemKeys);
                 res = llmRequest(
                     gemKeys,
-                    llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+                    llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
                     reqTimeout,
                     deadlineMs
                 );
             }
         } else {
+            var analysisModel = llmPickAnalysisModel(primaryModel, gemKeys);
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL" }),
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
                 reqTimeout,
                 deadlineMs
             );
@@ -927,14 +933,19 @@ function llmRecordDailyUsage(providerOrModel, ok, now) {
 }
 
 // === Quản lý trạng thái Key & Quota theo cặp (Key, Model) cho Google Gemini Free Tier ===
+var _LLM_FP_CACHE = {};
+
 function llmKeyFingerprint(apiKey) {
     var str = String(apiKey || "");
+    if (_LLM_FP_CACHE[str]) return _LLM_FP_CACHE[str];
     var hash = 5381;
     for (var i = 0; i < str.length; i++) {
         hash = ((hash << 5) + hash + str.charCodeAt(i)) & 0x7fffffff;
     }
     var tail = str.length >= 4 ? str.substring(str.length - 4) : str;
-    return "k" + hash.toString(36) + "_" + tail;
+    var fp = "k" + hash.toString(36) + "_" + tail;
+    _LLM_FP_CACHE[str] = fp;
+    return fp;
 }
 
 function llmNextPacificMidnightMs(now) {
@@ -950,13 +961,20 @@ function llmNextPacificMidnightMs(now) {
 }
 
 function llmLoadState(now) {
-    var state = { cursor: 0, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
+    var state = { cursor: 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
     try {
         var raw = localStorage.getItem(LLM_STATE_KEY);
         if (!raw) return state;
         var parsed = JSON.parse(String(raw));
         if (!parsed || typeof parsed !== "object") return state;
         if (typeof parsed.cursor === "number" && parsed.cursor >= 0) state.cursor = parsed.cursor;
+        if (parsed.cursorByModel && typeof parsed.cursorByModel === "object") {
+            for (var cm in parsed.cursorByModel) {
+                if (parsed.cursorByModel.hasOwnProperty(cm) && typeof parsed.cursorByModel[cm] === "number" && parsed.cursorByModel[cm] >= 0) {
+                    state.cursorByModel[cm] = parsed.cursorByModel[cm];
+                }
+            }
+        }
         if (parsed.stickyByBook && typeof parsed.stickyByBook === "object") state.stickyByBook = parsed.stickyByBook;
         if (parsed.authDead && typeof parsed.authDead === "object") {
             for (var fp in parsed.authDead) {
@@ -1029,7 +1047,14 @@ function llmLoadState(now) {
 function llmSaveState(state) {
     try {
         var now = new Date().getTime();
-        var compact = { cursor: state.cursor || 0, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
+        var compact = { cursor: state.cursor || 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
+        if (state.cursorByModel && typeof state.cursorByModel === "object") {
+            for (var cm in state.cursorByModel) {
+                if (state.cursorByModel.hasOwnProperty(cm) && typeof state.cursorByModel[cm] === "number" && state.cursorByModel[cm] >= 0) {
+                    compact.cursorByModel[cm] = state.cursorByModel[cm];
+                }
+            }
+        }
         var bookKeys = [];
         for (var bk in state.stickyByBook) {
             if (state.stickyByBook.hasOwnProperty(bk)) bookKeys.push(bk);
@@ -1120,6 +1145,7 @@ function llmResetKeyState(clearLogs) {
         } else {
             localStorage.setItem(LLM_STATE_KEY, JSON.stringify({
                 cursor: keepCursor,
+                cursorByModel: {},
                 stickyByBook: {},
                 authDead: {},
                 dsAuthDead: {},
@@ -1251,7 +1277,12 @@ function llmBuildKeyPlan(apiKeys, apiModel, bookId, state, now) {
         });
         for (var p = 0; p < paced.length; p++) queue.push(paced[p]);
     } else {
-        var startIndex = state.cursor % total;
+        var rawCur = (state.cursorByModel && typeof state.cursorByModel[apiModel] === "number")
+            ? state.cursorByModel[apiModel]
+            : (apiModel === "gemini-3.1-flash-lite"
+                ? ((state.cursor || 0) + Math.max(1, Math.floor(total / 2)))
+                : (state.cursor || 0));
+        var startIndex = rawCur % total;
         var readyMap = {};
         var pacedMap = {};
         for (var a1 = 0; a1 < ready.length; a1++) readyMap[ready[a1].index] = ready[a1];
@@ -1474,6 +1505,14 @@ function llmExtractGeminiOutput(data) {
     return { text: text, finishReason: normalizedFinish, error: "" };
 }
 
+function llmReportApiKeyStatus(apiKey, status, message) {
+    try {
+        if (typeof localConfig !== "undefined" && localConfig && typeof localConfig.reportApiKey === "function") {
+            localConfig.reportApiKey(String(apiKey || ""), String(status || "ok"), String(message || ""));
+        }
+    } catch (e) {}
+}
+
 function llmGetCandidateModels(requestSpec) {
     var primary = requestSpec && requestSpec._model ? requestSpec._model : LLM_DEFAULT_MODEL;
     var models = [primary];
@@ -1486,6 +1525,13 @@ function llmGetCandidateModels(requestSpec) {
             if (models.indexOf(info.cascade[i]) === -1) models.push(info.cascade[i]);
         }
     }
+    if (requestSpec && requestSpec._options && requestSpec._options.isAux) {
+        var liteModels = [];
+        for (var j = 0; j < models.length; j++) {
+            if (models[j].indexOf("flash-lite") >= 0) liteModels.push(models[j]);
+        }
+        if (liteModels.length > 0) return liteModels;
+    }
     return models;
 }
 
@@ -1496,9 +1542,10 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
 
     var now = new Date().getTime();
     var wallCap = now + LLM_MAX_WALL_MS;
+    var callCap = timeout ? Math.min(wallCap, now + Math.max(timeout + 10000, 30000)) : wallCap;
     var deadline = (deadlineMs && Number(deadlineMs) > 0)
-        ? Math.min(wallCap, Number(deadlineMs))
-        : (timeout ? Math.min(wallCap, now + Math.max(timeout + 15000, 35000)) : wallCap);
+        ? Math.min(callCap, Number(deadlineMs))
+        : callCap;
     var state = llmLoadState(now);
     var bookId = requestSpec && requestSpec._bookId ? requestSpec._bookId : "";
     var bookSlot = bookId || "_global";
@@ -1512,6 +1559,9 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
     var totalAttempts = 0;
     var soonestWaitSec = 0;
     var pendingErrCounts = {};
+    var preFetchSaved = false;
+    var dirtyRollback = false;
+    var isAuxReq = Boolean(requestSpec && requestSpec._options && requestSpec._options.isAux);
 
     for (var mIdx = 0; mIdx < candidateModels.length; mIdx++) {
         var loopNow = new Date().getTime();
@@ -1573,11 +1623,22 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
             bucket.ts.push(reqTime);
             bucket.lastAt = reqTime;
             state.buckets[item.bKey] = bucket;
-            if (!stickyMode) state.cursor = (keyIndex + 1) % apiKeys.length;
-            if (totalAttempts === 1) llmSaveState(state);
+            if (!stickyMode) {
+                var nextCur = (keyIndex + 1) % apiKeys.length;
+                if (!state.cursorByModel) state.cursorByModel = {};
+                state.cursorByModel[apiModel] = nextCur;
+                if (!isAuxReq) state.cursor = nextCur;
+            }
+            if (!preFetchSaved || dirtyRollback) {
+                preFetchSaved = true;
+                dirtyRollback = false;
+                llmSaveState(state);
+            }
 
             var hasFallbackModel = mIdx < candidateModels.length - 1;
-            var perAttemptCap = hasFallbackModel ? Math.min(timeout || 40000, 38000) : (timeout || 50000);
+            var isLiteModel = apiModel.indexOf("flash-lite") >= 0;
+            var capLimit = isLiteModel ? 26000 : 35000;
+            var perAttemptCap = hasFallbackModel ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var response;
             try {
                 response = fetch(endpoint, {
@@ -1594,6 +1655,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 if (bucket.ts.length > 0 && bucket.ts[bucket.ts.length - 1] === reqTime) {
                     bucket.ts.pop();
                     bucket.lastAt = bucket.ts.length > 0 ? bucket.ts[bucket.ts.length - 1] : 0;
+                    dirtyRollback = true;
                 }
                 if (state.stickyByBook[bookSlot] === item.fp) delete state.stickyByBook[bookSlot];
                 modelNetworkErrors++;
@@ -1609,7 +1671,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     }
                     curOvCatch.streak = Number(curOvCatch.streak || 0) + 1;
                     curOvCatch.streakAt = catchTime;
-                    if (curOvCatch.streak >= 2 || (catchTime - reqTime) >= 25000) {
+                    if (curOvCatch.streak >= 2 || (!isLiteModel && (catchTime - reqTime) >= 25000)) {
                         curOvCatch.until = catchTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
                     }
                     state.modelOverload[apiModel] = curOvCatch;
@@ -1654,12 +1716,14 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     if (bucket.ts.length > 0 && bucket.ts[bucket.ts.length - 1] === reqTime) {
                         bucket.ts.pop();
                         bucket.lastAt = bucket.ts.length > 0 ? bucket.ts[bucket.ts.length - 1] : 0;
+                        dirtyRollback = true;
                     }
                 }
 
                 if (errInfo.kind === "auth") {
                     state.authDead[item.fp] = errInfo.cooldownUntil;
                     if (state.stickyByBook[bookSlot] === item.fp) delete state.stickyByBook[bookSlot];
+                    llmReportApiKeyStatus(apiKey, "invalid", errInfo.message);
                     // Không đốt lượt thử vào key chết 401/403 để nhảy thẳng sang key sống tiếp theo
                     if (modelAttempts > 0) modelAttempts--;
                     if (totalAttempts > 0) totalAttempts--;
@@ -1675,6 +1739,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         bucket.coolReason = "rpd";
                         bucket.rpmStreak = 0;
                         bucket.rpmStreakAt = 0;
+                        llmReportApiKeyStatus(apiKey, "quota", "RPM->RPD");
                     } else {
                         bucket.coolUntil = respTime + llmParseRetryDelayMs(response, rawText, LLM_COOLDOWN_RPM_MS);
                         bucket.coolReason = "rpm";
@@ -1688,6 +1753,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 } else if (errInfo.kind === "rpd" || errInfo.kind === "limit_zero") {
                     bucket.coolUntil = errInfo.cooldownUntil;
                     bucket.coolReason = errInfo.kind;
+                    if (errInfo.kind === "rpd") llmReportApiKeyStatus(apiKey, "quota", errInfo.message);
                     if (errInfo.kind === "limit_zero") {
                         modelLimitZeroHits++;
                         if (modelLimitZeroHits >= 3 && mIdx < candidateModels.length - 1) {
@@ -1730,7 +1796,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         }
                         curOv.streak = Number(curOv.streak || 0) + 1;
                         curOv.streakAt = respTime;
-                        if (curOv.streak >= 2 || (respTime - reqTime) >= 25000) {
+                        if (curOv.streak >= 2 || (!isLiteModel && (respTime - reqTime) >= 25000)) {
                             curOv.until = respTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
                         }
                         state.modelOverload[apiModel] = curOv;
@@ -1797,6 +1863,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
             llmSaveState(state);
             llmFlushDailyUsageErrors(pendingErrCounts, respTime);
             llmRecordDailyUsage(apiModel, true, respTime);
+            llmReportApiKeyStatus(apiKey, "ok", "");
 
             var parsed = llmExtractGeminiOutput(data);
             return {

@@ -66,7 +66,7 @@ function baiduRequestTranslation(text, from, to, retryCount) {
                 from: from,
                 to: to,
                 corpusIds: [],
-                needPhonetic: true,
+                needPhonetic: false,
                 domain: "common"
             }),
             timeout: 30000

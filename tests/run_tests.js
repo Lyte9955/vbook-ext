@@ -942,7 +942,7 @@ test("32. v48: Line-level pronoun patch fixes only leaked lines via 3.1-flash-li
         "10. Cánh cửa sắt từ từ mở ra."
     ].join("\n");
     const ctx = loadSandbox(
-        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", free_tier_model_cascade: "false" },
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
         {},
         (url, opts) => {
             const b = JSON.parse(opts.body);
@@ -1090,6 +1090,140 @@ test("37. v48: repairRemainingChinese threads deadlineMs and filters compact mem
     ctxExp.repairRemainingChinese("gemini-3.5-flash-lite", ["k1"], "Hắn tu luyện 太古神诀.", "vi", "", 2048, "b1", 20000, Date.now() - 1000);
     assert.strictEqual(called, false, "Expired deadlineMs must skip fetch in repairRemainingChinese");
     return "Filtered fragment memory + deadlineMs threading OK";
+});
+
+test("38. v49: stripOuterCodeFence preserves full chapter when mid-chapter status box uses ```...```", () => {
+    const midBoxChapter = "Lâm Ngự bước vào đại sảnh.\n```\nHP: 100/100\nMP: 50/50\n```\nHắn nhìn quanh một vòng rồi mỉm cười.";
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
+        {},
+        () => ({ ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: midBoxChapter }] } }] }) })
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("林御走进大厅。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "game-he-thong");
+    assert.strictEqual(res.ok, true);
+    assert.ok(res.data.includes("Lâm Ngự bước vào đại sảnh."), "Opening paragraph must not be stripped");
+    assert.ok(res.data.includes("Hắn nhìn quanh một vòng rồi mỉm cười."), "Closing paragraph must not be stripped");
+    assert.ok(!res.data.includes("```"), "Stray markdown fences should be cleaned for TTS");
+    return "stripOuterCodeFence preserves mid-chapter box OK";
+});
+
+test("39. v49: requestTranslation reserves 25s for DeepSeek rescue & calls localConfig.reportApiKey", () => {
+    const reported = [];
+    let gemDeadlineSeen = 0;
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", deepseek_api_key_lines: "sk-1", enable_deepseek: "true", deepseek_rescue_fallback: "true", free_tier_model_cascade: "false" },
+        {},
+        (url) => {
+            if (url.includes("gitapihub")) {
+                return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "Bản dịch cứu hộ." }, finish_reason: "stop" }] }) };
+            }
+            return { ok: false, status: 403, text: () => JSON.stringify({ error: { message: "API_KEY_INVALID" } }), headers: { get: () => null } };
+        },
+        {
+            localConfig: {
+                getItem: (k) => ({ api_key_lines: "k1", deepseek_api_key_lines: "sk-1", enable_deepseek: "true", deepseek_rescue_fallback: "true", free_tier_model_cascade: "false" }[k] ?? null),
+                reportApiKey: (key, status, msg) => { reported.push([key, status]); }
+            }
+        }
+    );
+    ctx.load("translate.js");
+    const now = Date.now();
+    const res = ctx.requestTranslation(["k1"], "gemini-3.5-flash-lite", "sys", "text", 0.2, 2048, "b1", "zh", "vi", "chapterContent", 55000, "原文", now + 85000, false);
+    assert.strictEqual(res.text, "Bản dịch cứu hộ.");
+    assert.deepStrictEqual(reported, [["k1", "invalid"]]);
+    return "25s rescue reserve + reportApiKey OK";
+});
+
+test("40. v49: cursorByModel offsets 3.1-flash-lite by +30 keys & isAux locks cascade to flash-lite", () => {
+    const keys = [];
+    for (let i = 1; i <= 60; i++) keys.push("k" + i);
+    const ctx = loadSandbox({ free_tier_model_cascade: "true" }, {});
+    ctx.load("llm.js");
+    const st = ctx.llmLoadState(Date.now());
+    const p35 = ctx.llmBuildKeyPlan(keys, "gemini-3.5-flash-lite", "b1", st, Date.now());
+    const p31 = ctx.llmBuildKeyPlan(keys, "gemini-3.1-flash-lite", "b1", st, Date.now());
+    assert.strictEqual(p35.queue[0].index, 0);
+    assert.strictEqual(p31.queue[0].index, 30, "3.1-flash-lite should start +30 keys away from 3.5-flash-lite");
+
+    const auxModels = ctx.llmGetCandidateModels({ _model: "gemini-3.1-flash-lite", _isCustom: false, _options: { isAux: true } });
+    assert.ok(auxModels.every((m) => m.includes("flash-lite")), "isAux must stay within flash-lite models");
+    return "cursorByModel +30 offset & isAux lite lock OK";
+});
+
+test("41. v49: Inline <raw_chinese> in QT-Polish, default system_prompt detection, and compact QT glossary", () => {
+    const ctx = loadSandbox({ qt_polish_mode: "true", qt_polish_include_raw: "false" }, {});
+    ctx.load("translate.js");
+    const built = ctx.buildSelectiveQtPolishInput("第一行。\n第二行有生僻词。\n第三行。", "Dòng 1.\nDòng 2 có 生僻词.\nDòng 3.");
+    assert.strictEqual(built.mode, "inline");
+    assert.ok(built.text.includes("Dòng 2 có 生僻词. <raw_chinese>第二行有生僻词。</raw_chinese>"));
+    assert.ok(!built.text.includes("<raw_chinese>第一行。</raw_chinese>"));
+
+    const memPrompt = ctx.buildQtPolishMemoryPrompt({
+        entries: [
+            { rawSource: "林御", displaySource: "林御", target: "Lâm Ngự", kind: "character", note: "" },
+            { rawSource: "神眼", displaySource: "神眼", target: "Thần Nhãn", kind: "term", note: "" }
+        ]
+    }, "Lâm Ngự mở mắt.");
+    assert.ok(!memPrompt.includes("Lâm Ngự"), "Already-present Name without note should be omitted");
+    assert.ok(memPrompt.includes("Thần Nhãn"), "Missing term should be kept");
+    return "Inline raw_chinese + compact QT glossary OK";
+});
+
+test("42. v49: llmSaveStoryState preserves <- -> arrows & Drift Guard filters poisoned pronouns", () => {
+    const store = {};
+    const ctx = loadSandbox({ use_context_bridge: "true" }, store);
+    ctx.load("llm.js");
+    ctx.llmSaveStoryState("b_arrow", "[BỐI CẢNH] Đang ở đại sảnh.\n[XƯNG HÔ] Lâm Ngự <- Lê Niệm: học trưởng\nLâm Ngự -> Phùng lão sư: ta - ngài.");
+    const s1 = ctx.llmLoadStoryState("b_arrow");
+    assert.ok(s1.includes("Lâm Ngự <- Lê Niệm: học trưởng"), "<- ... -> must not be stripped as HTML");
+
+    ctx.llmSaveStoryState("b_poison", "[BỐI CẢNH] Đang ở trường.\n[XƯNG HÔ] Lâm Ngự -> Tô Mộc: anh - em.");
+    ctx.llmSaveStoryState("b_poison", "[BỐI CẢNH] Chương này chỉ có cảnh chiến đấu ác liệt trên sân thượng.");
+    const s2 = ctx.llmLoadStoryState("b_poison");
+    assert.ok(!s2.includes("anh - em"), "Poisoned [XƯNG HÔ] must not be preserved by Drift Guard");
+    return "Arrow preservation + Drift Guard pronoun filter OK";
+});
+
+test("43. v49: translationIsMemoryTerm blocks common nouns & translationNormalizeEntityTarget fixes capitalization", () => {
+    const ctx = loadSandbox({}, {});
+    ctx.load("prompts.js");
+    assert.strictEqual(ctx.translationIsMemoryTerm("少女", "cô gái", "一个少女走了过来。", true), false);
+    assert.strictEqual(ctx.translationIsMemoryTerm("林御的", "của Lâm Ngự", "林御的眼睛。", true), false);
+    assert.strictEqual(ctx.translationIsMemoryTerm("林御", "Lâm Ngự", "林御走了过来。", true), true);
+
+    assert.strictEqual(ctx.translationNormalizeEntityTarget("沈冰淼", "thẩm băng miểu", "character", true), "Thẩm Băng Miểu");
+    assert.strictEqual(ctx.translationNormalizeEntityTarget("林学长", "Lâm Học Trưởng", "character", true), "Lâm học trưởng");
+    assert.strictEqual(ctx.translationNormalizeEntityTarget("老王", "Lão Vương", "character", true), "lão Vương");
+    return "Stopwords + Rule #2 entity normalization OK";
+});
+
+test("44. v49: Extended benign pronouns, Vietnamese TTS Đ/Full-Width/「...」 fixes, & capture-context Gemini default", () => {
+    const ctx = loadSandbox({}, {});
+    ctx.load("translate.js");
+    assert.strictEqual(ctx.countForbiddenVietnamesePronouns("Lão ăn mày dáng vẻ thanh tao, đầy tớ và vua tôi đều kính nể."), 0);
+
+    const san = ctx.sanitizeTranslationOutput("Hắn dừng lại.Đột nhiên【Cấp Ｓ：１００％】hắn nói: “Ngươi dùng 「Mắt」 sao?”\n* * *\nHết.", "原文", "vi");
+    assert.ok(san.includes("lại. Đột nhiên"), "Should space after period before Vietnamese Đ");
+    assert.ok(san.includes("【Cấp S:100%】"), "Should normalize Full-Width ASCII");
+    assert.ok(san.includes("“Ngươi dùng 'Mắt' sao?”"), "Nested 「...」 inside “...” should become '...'");
+    assert.ok(!san.includes("* * *"), "Spaced scene break should be stripped");
+
+    let usedUrl = "";
+    const ctxCap = loadSandbox(
+        { api_key_lines: "k1", deepseek_api_key_lines: "sk-1", enable_deepseek: "true", deepseek_context_engine: "false", use_context_bridge: "true" },
+        {},
+        (url) => {
+            usedUrl = url;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: JSON.stringify({ story_state: "[BỐI CẢNH] Đang ở phòng thí nghiệm rộng lớn.", tail: "Hắn mở cửa bước ra ngoài." }) }] } }] }) };
+        },
+        { localBook: { getInfo: () => ({ id: "b1", lastReadChapterIndex: 1 }), getChapterContent: () => ({ content: "Đây là nội dung chương đủ dài để thu thập ngữ cảnh bằng Gemini miễn phí." }) } }
+    );
+    ctxCap.load("capture-context.js");
+    const capRes = ctxCap.execute();
+    assert.strictEqual(capRes.ok, true);
+    assert.ok(usedUrl.includes("generativelanguage.googleapis.com"), "capture-context should use Gemini when 2.2=OFF");
+    return "Pronoun/TTS fixes + capture-context Gemini default OK";
 });
 
 let passed = 0;
