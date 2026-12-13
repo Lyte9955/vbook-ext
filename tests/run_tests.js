@@ -1165,7 +1165,8 @@ test("41. v49: Inline <raw_chinese> in QT-Polish, default system_prompt detectio
             { rawSource: "神眼", displaySource: "神眼", target: "Thần Nhãn", kind: "term", note: "" }
         ]
     }, "Lâm Ngự mở mắt.");
-    assert.ok(!memPrompt.includes("Lâm Ngự"), "Already-present Name without note should be omitted");
+    assert.ok(!memPrompt.includes("- 林御 => Lâm Ngự"), "Already-present Name should be compacted into lock line");
+    assert.ok(memPrompt.includes("GIỮ NGUYÊN TÊN & THUẬT NGỮ CHUẨN") && memPrompt.includes("Lâm Ngự"), "Already-present Name must stay locked in compact line");
     assert.ok(memPrompt.includes("Thần Nhãn"), "Missing term should be kept");
     return "Inline raw_chinese + compact QT glossary OK";
 });
@@ -1224,6 +1225,133 @@ test("44. v49: Extended benign pronouns, Vietnamese TTS Đ/Full-Width/「...」 
     assert.strictEqual(capRes.ok, true);
     assert.ok(usedUrl.includes("generativelanguage.googleapis.com"), "capture-context should use Gemini when 2.2=OFF");
     return "Pronoun/TTS fixes + capture-context Gemini default OK";
+});
+
+test("45. v50: QT dictionary overrides stale translation_memory ('Thần thâu' vs 'Thần Túy') & <glossary> wins Recency", () => {
+    let capturedSys = "";
+    const upserted = [];
+    const mockBook = {
+        getInfo: () => ({ id: "b_thief", lastReadChapterIndex: 5 }),
+        getNames: () => ({}),
+        getQtNames: () => ({ "神偷": "Thần thâu" }),
+        getQtVietPhrases: () => ({})
+    };
+    const dbRows = [
+        { key: "神偷", value: JSON.stringify({ target: "Thần Túy", kind: "term", note: "" }) }
+    ];
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", qt_polish_mode: "true", qt_polish_include_raw: "false", use_context_bridge: "true", use_translation_memory: "true" },
+        { gemini_story_state_v1_b_thief: "[BỐI CẢNH] Hắn là Thần Túy nổi danh." },
+        (url, opts) => {
+            capturedSys = JSON.parse(opts.body).systemInstruction.parts[0].text;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Thần thâu khẽ mỉm cười." }] } }] }) };
+        },
+        {
+            localBook: mockBook,
+            localDatabase: {
+                count: () => dbRows.length,
+                list: () => dbRows,
+                get: () => null,
+                upsertAll: (bid, tbl, recs) => { upserted.push(...recs); return recs.length; },
+                clear: () => true
+            },
+            Qt: { translate: () => ({ translateText: "Thần thâu khẽ mỉm cười." }) }
+        }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("神偷微微一笑。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+    assert.strictEqual(res.ok, true);
+    assert.ok(upserted.some((r) => r.key === "神偷" && r.value.includes("Thần thâu")), "Stale translation_memory must be healed to Thần thâu");
+    assert.ok(!capturedSys.includes("Thần thâu (gốc: 神偷) => Thần Túy"), "Must never emit reversed rule forcing Thần Túy");
+    assert.ok(capturedSys.includes("GIỮ NGUYÊN TÊN & THUẬT NGỮ CHUẨN") && capturedSys.includes("Thần thâu"), "QT-Polish must lock Thần thâu");
+    assert.ok(capturedSys.lastIndexOf("<glossary>") > capturedSys.lastIndexOf("<story_state>"), "<glossary> must follow <story_state> for Recency");
+    assert.ok(capturedSys.lastIndexOf("<hard_pronoun_lock>") > capturedSys.lastIndexOf("<glossary>"), "<hard_pronoun_lock> must remain last");
+    return "QT override + DB self-heal + Recency order OK";
+});
+
+test("46. v50: Eco Mode repairs 1-7 rare/radical Han chars when QT cannot translate them", () => {
+    let calls = 0;
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", free_tier_eco_mode: "true", deepseek_context_engine: "false", use_context_bridge: "false", free_tier_model_cascade: "false" },
+        {},
+        () => {
+            calls++;
+            if (calls === 1) {
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Con 饕餮 và 〇 đang gầm gừ." }] } }] }) };
+            }
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: { parts: [{ text: JSON.stringify({ items: [{ id: "0", translation: "Thao Thiết" }, { id: "1", translation: "linh" }] }) }] }
+                    }]
+                })
+            };
+        },
+        { Qt: { translate: (s) => ({ translateText: s }) } }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("饕餮和〇在低吼。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(calls, 2, "Must trigger AI repair even for < 8 Han chars when QT fails");
+    assert.strictEqual(ctx.countChinese(res.data), 0, "Output must have 0 remaining Han chars");
+    assert.ok(res.data.includes("Thao Thiết"));
+    return "1-7 rare Han AI repair OK";
+});
+
+test("47. v50: Unclosed <raw_chinese> preserves tail & missing_tail truncation triggers auto-retry", () => {
+    const ctxSan = loadSandbox({}, {});
+    ctxSan.load("translate.js");
+    const unclosedOut = "Đoạn 1 bình thường.\nĐoạn 2 có thẻ lỗi <raw_chinese> câu gốc bị kẹt\nĐoạn cuối chương vẫn phải được giữ nguyên vẹn.";
+    const cleaned = ctxSan.sanitizeTranslationOutput(unclosedOut, "原文", "vi");
+    assert.ok(cleaned.includes("Đoạn cuối chương vẫn phải được giữ nguyên vẹn."), "Unclosed <raw_chinese> must only strip its own line");
+
+    const origLines = [];
+    for (let i = 1; i <= 7; i++) {
+        origLines.push("第" + i + "段：林御在幽暗的走廊里缓缓前行，仔细观察着墙壁上诡异的壁画与古老的符文，心中暗自警惕着随时可能出现的危险。");
+    }
+    origLines.push("第8段：突然之间，教堂钟楼传来沉闷的钟声，铁门缓缓开启，露出里面闪耀着金光的宝箱。");
+    origLines.push("第9段：黎念握紧手中长剑，转身对林御说道，必须立刻摧毁祭坛上的水晶球才能逃离幻境。");
+    origLines.push("第10段：伴随着轰鸣声，整座古堡开始剧烈震动，两人纵身跃入传送阵消失在夜色之中。");
+    const orig10 = origLines.join("\n");
+    const qtLines = [];
+    for (let i = 1; i <= 7; i++) {
+        qtLines.push("Đoạn " + i + ": Lâm Ngự tại u ám hành lang chậm rãi tiến lên, cẩn thận quan sát vách tường quỷ dị bích họa cùng cổ xưa phù văn, trong lòng âm thầm cảnh giác nguy hiểm.");
+    }
+    qtLines.push("Đoạn 8: Đột nhiên tháp chuông nhà thờ truyền đến tiếng chuông trầm đục, cửa sắt từ từ mở ra, lộ ra bảo rương lấp lánh ánh vàng.");
+    qtLines.push("Đoạn 9: Lê Niệm nắm chặt trường kiếm trong tay, xoay người nói với Lâm Ngự rằng phải lập tức phá hủy quả cầu pha lê trên tế đàn mới thoát khỏi huyễn cảnh.");
+    qtLines.push("Đoạn 10: Kèm theo tiếng ầm vang, cả tòa cổ bảo bắt đầu rung chuyển dữ dội, hai người tung người nhảy vào trận pháp truyền tống biến mất trong màn đêm.");
+    const trunc7 = qtLines.slice(0, 7).join("\n");
+    const full10 = qtLines.join("\n");
+    let calls = 0;
+    const ctxTrunc = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
+        {},
+        () => {
+            calls++;
+            const out = calls === 1 ? trunc7 : full10;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: out }] } }] }) };
+        },
+        {
+            Qt: {
+                translate: (s) => {
+                    const str = String(s || "");
+                    if (str.indexOf("第8段") >= 0 && str.indexOf("第1段") < 0) {
+                        return { translateText: qtLines.slice(7).join("\n") };
+                    }
+                    return { translateText: full10 };
+                }
+            }
+        }
+    );
+    ctxTrunc.load("translate.js");
+    const res = ctxTrunc.execute(orig10, "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(calls, 2, "Missing tail (7/10 paragraphs) must trigger automatic retry");
+    assert.ok(res.data.includes("Đoạn 10:"), "Retried output must include final paragraph");
+    return "Unclosed tag safe + missing_tail auto-retry OK";
 });
 
 let passed = 0;

@@ -129,7 +129,7 @@ function llmAddGeminiConfig(config) {
     };
     config[translationConfigKey("free_tier_eco_mode")] = {
         title: "1.4. Chế độ Tiết kiệm Free Tier (Eco Mode)",
-        subtitle: "Giảm lượt gọi phụ: khi sót 1-7 chữ Hán tự sửa nhanh bằng QT offline (0 token), chỉ gọi AI khi sót >= 8 chữ",
+        subtitle: "Giảm lượt gọi phụ: ưu tiên vá nhanh chữ Hán sót bằng QT offline (0 token) trước, chỉ gọi AI khi QT không dịch được",
         "default": "true",
         mode: "toggle"
     };
@@ -574,10 +574,12 @@ function llmNormalizeDeepSeekEndpoint(raw) {
 
 function llmStripThinkTags(text) {
     return String(text || "")
-        .replace(/<(think|thought|reasoning)>[\s\S]*?(?:<\/\1>|$)/gi, "")
-        .replace(/<\/?(?:think|thought|reasoning)>/gi, "")
-        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|raw_chinese)>[\s\S]*?(?:<\/\1>|$)/gi, "")
-        .replace(/<\/?(?:story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|raw_chinese|qt_draft)>/gi, "")
+        .replace(/<(think|thought|reasoning)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/^\s*<(?:think|thought|reasoning)\b[^>]*>[\s\S]*$/i, "")
+        .replace(/<raw_chinese\b[^>]*>[\s\S]*?<\/raw_chinese\s*>/gi, "")
+        .replace(/<raw_chinese\b[^>]*>[^\r\n]*/gi, "")
+        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|raw_chinese|qt_draft)\b[^>]*>/gi, "")
         .trim();
 }
 
@@ -1172,7 +1174,7 @@ function llmRecordError(stage, detail) {
         }
         localStorage.setItem(LLM_ERROR_LOG_KEY, JSON.stringify(list));
         var st = String(stage || "");
-        if (st === "RESCUE" || st === "PRONOUN_FIX") {
+        if (st === "RESCUE" || st === "PRONOUN_FIX" || st === "TRUNC_FIX") {
             var usage = llmLoadDailyUsage();
             if (!usage.events) usage.events = {};
             usage.events[st] = Number(usage.events[st] || 0) + 1;

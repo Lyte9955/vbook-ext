@@ -299,7 +299,7 @@ function translationLanguageName(code) {
 var TRANSLATION_SCRIPTS = {
     kana: /[\u3040-\u30ff\u31f0-\u31ff]/g,
     hangul: /[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]/g,
-    han: /[\u3400-\u9fff\uf900-\ufaff]/g,
+    han: /(?:[\u2e80-\u2eff\u2f00-\u2fdf\u3007\u3400-\u9fff\uf900-\ufaff]|[\ud840-\ud87f][\udc00-\udfff])/g,
     cyrillic: /[\u0400-\u04ff]/g,
     arabic: /[\u0600-\u06ff\u0750-\u077f]/g,
     hebrew: /[\u0590-\u05ff]/g,
@@ -465,7 +465,7 @@ function translationTermInText(text, term) {
     var value = String(text || "");
     var needle = String(term || "");
     if (!needle) return false;
-    if (/[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]/.test(needle)) {
+    if (/[\u3040-\u30ff\u2e80-\u2eff\u2f00-\u2fdf\u3007\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af\u0e00-\u0e7f]|[\ud840-\ud87f][\udc00-\udfff]/.test(needle)) {
         return value.indexOf(needle) >= 0;
     }
     var position = value.indexOf(needle);
@@ -501,7 +501,7 @@ function translationIsMemoryTerm(term, target, text, chineseSource) {
     if (chineseSource) {
         if (source.length < 2 || source.length > 25) return false;
         if (TRANSLATION_COMMON_ZH_STOPWORDS[source]) return false;
-        if (!/[\u3400-\u9fff\uf900-\ufaff]/.test(source)) return false;
+        if (!/(?:[\u2e80-\u2eff\u2f00-\u2fdf\u3007\u3400-\u9fff\uf900-\ufaff]|[\ud840-\ud87f][\udc00-\udfff])/.test(source)) return false;
         if (/[，。！？；：、“”‘’"'【】（）()\[\]《》〈〉…—\r\n\t]/.test(source)) return false;
         if (/[的了着过吗呢吧啊呀哦嘛]$/.test(source)) return false;
         return String(text || "").indexOf(source) >= 0;

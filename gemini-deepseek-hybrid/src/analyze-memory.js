@@ -465,6 +465,14 @@ function analysisMergeEntities(bookId, memory, entities, text, position, chinese
     var records = [];
     var qtSyncItems = [];
     var touched = {};
+    var bookNames = {};
+    var qtNames = {};
+    var qtVp = {};
+    if (chinese && !chineseTarget && String(targetLang || "vi") === "vi") {
+        try { bookNames = analysisCopyPlainMap(localBook.getNames()); } catch (eBn) {}
+        try { qtNames = analysisCopyPlainMap(localBook.getQtNames()); } catch (eQn) {}
+        try { qtVp = analysisCopyPlainMap(localBook.getQtVietPhrases()); } catch (eQv) {}
+    }
 
     for (var index = 0; index < entities.length; index++) {
         var entity = entities[index];
@@ -480,9 +488,10 @@ function analysisMergeEntities(bookId, memory, entities, text, position, chinese
         if (!canonical) canonical = source;
         if (touched[canonical]) continue;
 
+        var dictTarget = analysisOneLine(bookNames[canonical] || qtNames[canonical] || qtVp[canonical] || "");
         var old = memory[canonical] || {};
         var merged = {};
-        merged.target = analysisOneLine(old.target) || target;
+        merged.target = analysisOneLine(old.target) || dictTarget || target;
         merged.kind = analysisNormalizeKind(old.kind || entity.kind);
         merged.note = analysisOneLine(old.note || "");
         merged.aliases = analysisMergeAliases(old.aliases, entity.aliases, canonical, text, chinese);
@@ -631,7 +640,7 @@ function analysisStripFence(value) {
 }
 
 function analysisContainsChinese(value) {
-    return /[\u3400-\u9fff\uf900-\ufaff]/.test(String(value || ""));
+    return /(?:[\u2e80-\u2eff\u2f00-\u2fdf\u3007\u3400-\u9fff\uf900-\ufaff]|[\ud840-\ud87f][\udc00-\udfff])/.test(String(value || ""));
 }
 
 function analysisOneLine(value) {

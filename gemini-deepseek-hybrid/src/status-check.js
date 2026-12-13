@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v49");
+        lines.push("Phiên bản extension: v50");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -161,6 +161,7 @@ function execute() {
             if (daily.events) {
                 if (Number(daily.events.RESCUE || 0) > 0) usageParts.push("Cứu hộ: " + Number(daily.events.RESCUE));
                 if (Number(daily.events.PRONOUN_FIX || 0) > 0) usageParts.push("Sửa đại từ: " + Number(daily.events.PRONOUN_FIX));
+                if (Number(daily.events.TRUNC_FIX || 0) > 0) usageParts.push("Vá cụt chương: " + Number(daily.events.TRUNC_FIX));
             }
             if (usageParts.length > 0) {
                 lines.push("Thống kê hôm nay (" + daily.day + " PT): " + usageParts.join(" | "));

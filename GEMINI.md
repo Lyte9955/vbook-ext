@@ -1,14 +1,14 @@
 # Dự án vBook Extension: Gemini + DeepSeek Hybrid
 
 ## 1. Tổng quan & Trạng thái hiện tại
-- **Phiên bản hiện tại**: `v49` (44/44 test PASS).
+- **Phiên bản hiện tại**: `v50` (47/47 test PASS).
 - **Kho GitHub kệ vBook**: `Lyte9955/vbook-ext` (nhánh `main`).
 - **Link kệ trên vBook**: `https://raw.githubusercontent.com/Lyte9955/vbook-ext/main/plugin.json`
 - **App mục tiêu**: vBook Android `1.2.9` (APK tham khảo ở `tools/`, đã bị `.gitignore`).
 - **Tài nguyên của người dùng**:
   - **60 API key Google Gemini** (6 tài khoản × 10 project, xếp xen kẽ).
   - **1 API key DeepSeek (Gitapihub)**: `https://api.gitapihub.com/v1/chat/completions` — chỉ dùng **cứu hộ**.
-  - **Cấu hình vBook Android**: 1 luồng, giãn cách `1000ms`, tắt Cronet, thử lại `5` lần; `max_length: 4500`, `max_line: 180`.
+  - **Cấu hình vBook Android**: 1 luồng, giãn cách `1000ms`, tắt Cronet, thử lại `5` lần; `max_length: 6000`, `max_line: 450`.
 
 ## 2. Cấu trúc thư mục & Quy tắc đóng gói BẮT BUỘC
 - `plugin.json` (gốc): **BẮT BUỘC** giữ `"path"` trỏ tới `gemini-deepseek-hybrid/plugin.zip`.

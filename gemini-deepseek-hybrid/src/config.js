@@ -38,7 +38,7 @@ function execute() {
     llmAddContextBridgeConfig(config);
     config[translationConfigKey("retry_untranslated_chinese")] = {
         title: "3.4. Tự sửa chữ Hán còn sót",
-        subtitle: "Sót >= 8 chữ Hán dùng AI sửa theo ngữ cảnh; sót 1-7 chữ Hán tự vá nhanh bằng QT offline (0 token) để TTS đọc mượt",
+        subtitle: "Ưu tiên vá nhanh bằng QT offline (0 token) trước, còn sót chữ Hán nào thì gọi AI sửa sạch theo ngữ cảnh để TTS đọc mượt",
         "default": "true",
         mode: "toggle"
     };

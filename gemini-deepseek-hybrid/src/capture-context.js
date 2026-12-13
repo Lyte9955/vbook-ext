@@ -149,7 +149,7 @@ function execute() {
     llmSaveStoryState(bookId, nextState);
     if (picked.isVietnamese) {
         llmSaveContextBridge(bookId, picked.text, 40);
-    } else if (nextTail && nextTail.length >= 40 && !/[\u3400-\u9fff]/.test(nextTail)) {
+    } else if (nextTail && nextTail.length >= 40 && !/(?:[\u2e80-\u2eff\u2f00-\u2fdf\u3007\u3400-\u9fff\uf900-\ufaff]|[\ud840-\ud87f][\udc00-\udfff])/.test(nextTail)) {
         llmSaveContextBridge(bookId, nextTail, 40);
     }
 
