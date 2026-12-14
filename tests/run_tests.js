@@ -1478,6 +1478,164 @@ test("49. v51: 503 overload cooldown, instant DeepSeek bypass when all Gemini ov
     return "503 cooldown + 0ms bypass + DeepSeek key/thinking fallback OK";
 });
 
+test("50. v52: Work around vBook Lrq8 CoroutineScope poisoning after 30s 504 via Script.execute isolated fetch", () => {
+    function makeMockScriptBridge(freshHandler) {
+        let handleSeq = 0;
+        const handles = {};
+        return {
+            execute: (scriptCode, funcName, inputArg) => {
+                const childCtx = {
+                    JSBridge: {
+                        execFunction: (arr) => {
+                            const fn = arr[0];
+                            if (fn === "Http_fetch") {
+                                const hId = "iso-h-" + (++handleSeq);
+                                handles[hId] = freshHandler(arr[1], JSON.parse(arr[2] || "{}"));
+                                return hId;
+                            }
+                            const resp = handles[arr[1]];
+                            if (fn === "HttpResponse_ok") return Boolean(resp && resp.ok);
+                            if (fn === "HttpResponse_status") return Number(resp && resp.status || 0);
+                            if (fn === "HttpResponse_text") return resp && typeof resp.text === "function" ? resp.text() : "";
+                            if (fn === "HttpResponse_header") return resp && resp.headers ? (resp.headers[String(arr[2] || "").toLowerCase()] || "") : "";
+                            return null;
+                        }
+                    },
+                    JSON
+                };
+                vm.createContext(childCtx);
+                vm.runInContext(String(scriptCode), childCtx);
+                return childCtx[funcName](inputArg);
+            }
+        };
+    }
+
+    // Case A: Cascade enabled — 30s 504 on gemini-3.8-flash poisons main fetch(), gemini-3.5-flash-lite succeeds via Script.execute
+    let nowA = 1700000000000;
+    const RealDate = Date;
+    function FakeDateA(ms) { return new RealDate(ms === undefined ? nowA : ms); }
+    FakeDateA.now = () => nowA;
+    let mainPoisonedA = false;
+    let isoCallsA = 0;
+    const ctxA = loadSandbox(
+        { api_key_lines: "k1\nk2", deepseek_api_key_lines: "sk-1", enable_deepseek: "true", deepseek_rescue_fallback: "true", free_tier_model_cascade: "true" },
+        {},
+        (url, opts) => {
+            if (mainPoisonedA) return { ok: false, status: 504, text: () => "" };
+            mainPoisonedA = true;
+            nowA += 30000;
+            return { ok: false, status: 504, text: () => "" };
+        },
+        {
+            Date: FakeDateA,
+            Script: makeMockScriptBridge((url) => {
+                isoCallsA++;
+                nowA += 2000;
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Dịch thành công qua Script.execute!" }] } }] }) };
+            })
+        }
+    );
+    ctxA.load("translate.js");
+    const resA = ctxA.requestTranslation(["k1", "k2"], "gemini-3.8-flash", "sys", "text", 0.2, 2048, "b1", "zh", "vi", "chapterContent", 55000, "原文", nowA + 85000, false);
+    assert.strictEqual(resA.error, "");
+    assert.strictEqual(resA.text, "Dịch thành công qua Script.execute!");
+    assert.strictEqual(isoCallsA, 1, "Must use Script.execute once main scope is poisoned");
+
+    // Case B: Cascade disabled — 30s 504 on gemini-3.6-flash poisons main fetch(), DeepSeek rescue succeeds on 1st try via Script.execute
+    let nowB = 1700000000000;
+    function FakeDateB(ms) { return new RealDate(ms === undefined ? nowB : ms); }
+    FakeDateB.now = () => nowB;
+    let mainPoisonedB = false;
+    let isoGemCallsB = 0;
+    let isoDsCallsB = 0;
+    const ctxB = loadSandbox(
+        { api_key_lines: "k1\nk2", deepseek_api_key_lines: "sk-1", enable_deepseek: "true", deepseek_rescue_fallback: "true", free_tier_model_cascade: "false" },
+        {},
+        () => {
+            if (mainPoisonedB) return { ok: false, status: 504, text: () => "" };
+            mainPoisonedB = true;
+            nowB += 30000;
+            return { ok: false, status: 504, text: () => "" };
+        },
+        {
+            Date: FakeDateB,
+            Script: makeMockScriptBridge((url) => {
+                if (url.includes("gitapihub")) {
+                    isoDsCallsB++;
+                    nowB += 4000;
+                    return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "DeepSeek cứu hộ qua Script.execute!" }, finish_reason: "stop" }] }) };
+                }
+                isoGemCallsB++;
+                nowB += 20000;
+                return { ok: false, status: 504, text: () => "" };
+            })
+        }
+    );
+    ctxB.load("translate.js");
+    const resB = ctxB.requestTranslation(["k1", "k2"], "gemini-3.6-flash", "sys", "text", 0.2, 2048, "b1", "zh", "vi", "chapterContent", 55000, "原文", nowB + 85000, false);
+    assert.strictEqual(resB.error, "");
+    assert.strictEqual(resB.text, "DeepSeek cứu hộ qua Script.execute!");
+    assert.strictEqual(isoGemCallsB, 1, "2nd Gemini attempt should use isolated fetch");
+    assert.strictEqual(isoDsCallsB, 1, "DeepSeek rescue must succeed on 1st try via Script.execute");
+    return "Cascade + DeepSeek rescue bypass Lrq8 poison via Script.execute OK";
+});
+
+test("51. v52: DeepSeek Gitapihub top-level message parsing & self-heal when main scope pre-poisoned", () => {
+    const store = {};
+    const ctx401 = loadSandbox(
+        { deepseek_api_key_lines: "sk-bad", enable_deepseek: "true" },
+        store,
+        () => ({ ok: false, status: 401, text: () => JSON.stringify({ code: "authentication_error", message: "API key sai từ Gitapihub" }) })
+    );
+    ctx401.load("llm.js");
+    const r401 = ctx401.llmDeepSeekRequest("sys", "user", {}, 30000);
+    assert.ok(r401.error.includes("API key sai từ Gitapihub"), "Must parse top-level message from Gitapihub JSON");
+
+    const ctxHtml = loadSandbox(
+        { deepseek_api_key_lines: "sk-1", enable_deepseek: "true" },
+        {},
+        () => ({ ok: false, status: 502, text: () => "<html><body>502 Bad Gateway</body></html>" })
+    );
+    ctxHtml.load("llm.js");
+    const rHtml = ctxHtml.llmDeepSeekRequest("sys", "user", {}, 30000);
+    assert.ok(rHtml.error.includes("502 Bad Gateway"), "Must extract stripped HTML snippet on non-JSON error");
+
+    let isoCalls = 0;
+    const ctxHeal = loadSandbox(
+        { deepseek_api_key_lines: "sk-1", enable_deepseek: "true" },
+        {},
+        () => ({ ok: false, status: 504, text: () => "" }),
+        {
+            Script: {
+                execute: (scriptCode, funcName, inputArg) => {
+                    isoCalls++;
+                    const childCtx = {
+                        JSBridge: {
+                            execFunction: (arr) => {
+                                if (arr[0] === "Http_fetch") return "h1";
+                                if (arr[0] === "HttpResponse_ok") return true;
+                                if (arr[0] === "HttpResponse_status") return 200;
+                                if (arr[0] === "HttpResponse_text") return JSON.stringify({ choices: [{ message: { content: "Self-healed!" }, finish_reason: "stop" }] });
+                                return "";
+                            }
+                        },
+                        JSON
+                    };
+                    vm.createContext(childCtx);
+                    vm.runInContext(String(scriptCode), childCtx);
+                    return childCtx[funcName](inputArg);
+                }
+            }
+        }
+    );
+    ctxHeal.load("llm.js");
+    const rHeal = ctxHeal.llmDeepSeekRequest("sys", "user", {}, 30000);
+    assert.strictEqual(rHeal.error, "");
+    assert.strictEqual(rHeal.text, "Self-healed!");
+    assert.strictEqual(isoCalls, 1, "Pre-poisoned 0s empty 504 must self-heal immediately via Script.execute");
+    return "Gitapihub error parsing + pre-poisoned self-heal OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

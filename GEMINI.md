@@ -1,7 +1,7 @@
 # Dự án vBook Extension: Gemini + DeepSeek Hybrid
 
 ## 1. Tổng quan & Trạng thái hiện tại
-- **Phiên bản hiện tại**: `v51` (49/49 test PASS).
+- **Phiên bản hiện tại**: `v52` (51/51 test PASS).
 - **Kho GitHub kệ vBook**: `Lyte9955/vbook-ext` (nhánh `main`).
 - **Link kệ trên vBook**: `https://raw.githubusercontent.com/Lyte9955/vbook-ext/main/plugin.json`
 - **App mục tiêu**: vBook Android `1.2.9` (APK tham khảo ở `tools/`, đã bị `.gitignore`).
@@ -20,7 +20,7 @@
 - Môi trường Windows: Node.js LTS + Git đã cài qua winget; cần nạp lại PATH (`Machine` + `User`) trước khi gọi `node`/`git`; dùng `python` (không phải `python3`).
 
 ## 3. Kiến trúc v40: "60 key Gemini gánh 99%, DeepSeek chỉ cứu hộ"
-1. **Dịch chính (`src/llm.js`)**: xoay vòng tuần tự 60 key, lướt key 401/403 và 429; Circuit Breaker né model nặng 10 phút khi 504; cache model 404.
+1. **Dịch chính (`src/llm.js`)**: xoay vòng tuần tự 60 key, lướt key 401/403 và 429; Circuit Breaker né model nặng 10 phút khi 504; cache model 404; tự cô lập HTTP qua `Script.execute` khi `Lrq8` của vBook bị hủy `CoroutineScope` sau timeout.
 2. **Ngữ cảnh truyện**: mục `2.2` mặc định **TẮT** → `gemini-3.5-flash-lite` cập nhật `story_state` theo chu kỳ mục `2.2b` (mặc định 2 chương); cầu nối cuối chương lưu mọi chương. `2.2` BẬT → DeepSeek, lỗi thì tự rơi về Gemini.
 3. **DeepSeek cứu hộ (`2.4`)**: khi Gemini chặn `PROHIBITED_CONTENT/SAFETY`, cắt `max_tokens`, hoặc lỗi toàn chuỗi model.
 4. **Cầu dao DeepSeek**: HTTP 401/402/403 → tạm ngắt key 6 giờ (`dsAuthDead` trong `gemini_ft_state_v2`); `reset-keys` gỡ ngay.

@@ -420,6 +420,146 @@ function llmSupportsThinkingDisable(endpoint, model) {
     return false;
 }
 
+var _LLM_HTTP_SCOPE_POISONED = false;
+var LLM_ISOLATED_FETCH_SCRIPT = [
+    "function _vbookIsoFetch(raw) {",
+    "  try {",
+    "    var p = JSON.parse(String(raw));",
+    "    var ok = false; var st = 0; var tx = ''; var ra = '';",
+    "    if (typeof JSBridge !== 'undefined' && JSBridge && typeof JSBridge.execFunction === 'function') {",
+    "      var h = JSBridge.execFunction(['Http_fetch', p.url, JSON.stringify(p.opts)]);",
+    "      ok = Boolean(JSBridge.execFunction(['HttpResponse_ok', h]));",
+    "      st = Number(JSBridge.execFunction(['HttpResponse_status', h]) || 0);",
+    "      tx = String(JSBridge.execFunction(['HttpResponse_text', h, 'utf-8']) || '');",
+    "      try { ra = String(JSBridge.execFunction(['HttpResponse_header', h, 'retry-after']) || ''); } catch (eH) {}",
+    "    } else if (typeof fetch === 'function') {",
+    "      var r = fetch(p.url, p.opts);",
+    "      ok = Boolean(r && r.ok);",
+    "      st = Number(r && r.status || 0);",
+    "      tx = String(r && r.text ? (r.text() || '') : '');",
+    "      try { if (r && typeof r.header === 'function') ra = String(r.header('retry-after') || ''); } catch (eH2) {}",
+    "    }",
+    "    return JSON.stringify({ ok: ok, status: st, text: tx, retryAfter: ra, err: '' });",
+    "  } catch (e) {",
+    "    return JSON.stringify({ ok: false, status: 0, text: '', retryAfter: '', err: String(e) });",
+    "  }",
+    "}"
+].join("\n");
+
+function llmCanUseIsolatedFetch() {
+    return typeof Script !== "undefined" && Script && typeof Script.execute === "function";
+}
+
+function llmFetchTransport(url, opts, forceIsolated) {
+    var reqAt = new Date().getTime();
+    if ((forceIsolated || _LLM_HTTP_SCOPE_POISONED) && llmCanUseIsolatedFetch()) {
+        var isoErrMsg = "";
+        try {
+            var isoRaw = Script.execute(
+                LLM_ISOLATED_FETCH_SCRIPT,
+                "_vbookIsoFetch",
+                JSON.stringify({ url: String(url || ""), opts: opts })
+            );
+            var parsed = null;
+            try { parsed = isoRaw ? JSON.parse(String(isoRaw)) : null; } catch (eIsoParse) {}
+            if (parsed && !parsed.err) {
+                var isoRespTime = new Date().getTime();
+                var isoOk = Boolean(parsed.ok);
+                var isoSt = Number(parsed.status || 0);
+                var isoTx = String(parsed.text || "");
+                var isoRa = String(parsed.retryAfter || "");
+                var isoRespObj = {
+                    ok: isoOk,
+                    status: isoSt,
+                    text: function () { return isoTx; },
+                    headers: { "retry-after": isoRa }
+                };
+                return {
+                    response: isoRespObj,
+                    isOk: isoOk,
+                    status: isoSt,
+                    rawText: isoTx,
+                    respTime: isoRespTime,
+                    respSec: Math.round((isoRespTime - reqAt) / 1000),
+                    error: "",
+                    isolated: true
+                };
+            }
+            isoErrMsg = (parsed && parsed.err) ? String(parsed.err) : "invalid isolated response";
+        } catch (eIso) {
+            isoErrMsg = String(eIso);
+        }
+        if (forceIsolated || _LLM_HTTP_SCOPE_POISONED) {
+            var isoFailTime = new Date().getTime();
+            return {
+                response: null,
+                isOk: false,
+                status: 0,
+                rawText: "",
+                respTime: isoFailTime,
+                respSec: Math.round((isoFailTime - reqAt) / 1000),
+                error: "Isolated fetch failed: " + isoErrMsg,
+                isolated: true
+            };
+        }
+    }
+
+    var response;
+    try {
+        response = fetch(url, opts);
+    } catch (e) {
+        _LLM_HTTP_SCOPE_POISONED = true;
+        var errTime = new Date().getTime();
+        return {
+            response: null,
+            isOk: false,
+            status: 0,
+            rawText: "",
+            respTime: errTime,
+            respSec: Math.round((errTime - reqAt) / 1000),
+            error: String(e),
+            isolated: false
+        };
+    }
+    if (!response) {
+        var emptyTime = new Date().getTime();
+        return {
+            response: null,
+            isOk: false,
+            status: 0,
+            rawText: "",
+            respTime: emptyTime,
+            respSec: Math.round((emptyTime - reqAt) / 1000),
+            error: "",
+            isolated: false
+        };
+    }
+
+    // Đọc response trước rồi mới đo thời gian vì fetch() của vBook là lazy (chỉ thực thi mạng khi đọc ok/status/text)
+    var isOk = false;
+    var status = 0;
+    var rawText = "";
+    try {
+        isOk = Boolean(response.ok);
+        status = Number(response.status || 0);
+        rawText = String(response.text() || "");
+    } catch (eRead) {}
+    var respTime = new Date().getTime();
+    if (!isOk && (status === 504 || status === 0) && !rawText) {
+        _LLM_HTTP_SCOPE_POISONED = true;
+    }
+    return {
+        response: response,
+        isOk: isOk,
+        status: status,
+        rawText: rawText,
+        respTime: respTime,
+        respSec: Math.round((respTime - reqAt) / 1000),
+        error: "",
+        isolated: false
+    };
+}
+
 // === DeepSeek (Gitapihub) Coordinator Engine ===
 function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
     if (!llmReadBoolConfig("enable_deepseek", true)) {
@@ -495,49 +635,49 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             delete body.thinking;
         }
         var payload = JSON.stringify(body);
-        var dsReqAt = new Date().getTime();
         triedCalls++;
         dsState.dsCursor = (i + 1) % dsKeys.length;
-        var response;
-        try {
-            response = fetch(endpoint, {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Authorization": "Bearer " + dsKeys[i]
-                },
-                body: payload,
-                timeout: reqTimeout
-            });
-        } catch (e) {
-            var dsErrSec = Math.round((new Date().getTime() - dsReqAt) / 1000);
-            lastError = "DeepSeek [" + activeModel + "] (" + dsErrSec + "s): " + String(e);
+        var dsFetchOpts = {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + dsKeys[i]
+            },
+            body: payload,
+            timeout: reqTimeout
+        };
+        var tx = llmFetchTransport(endpoint, dsFetchOpts, false);
+        if (!tx.isolated && !tx.error && !tx.isOk && (tx.status === 504 || tx.status === 0) && !tx.rawText && tx.respSec <= 1 && llmCanUseIsolatedFetch()) {
+            tx = llmFetchTransport(endpoint, dsFetchOpts, true);
+        }
+        if (tx.error) {
+            lastError = "DeepSeek [" + activeModel + "] (" + tx.respSec + "s): " + tx.error;
             if (dsKeys.length === 1 && dsModel === fallbackModel) break;
             continue;
         }
-        if (!response) {
+        if (!tx.response) {
             lastError = "DeepSeek [" + activeModel + "]: phản hồi rỗng từ fetch";
             continue;
         }
 
-        // Đọc response trước rồi mới đo thời gian vì fetch() của vBook là lazy (chỉ thực thi mạng khi đọc ok/status/text)
-        var dsIsOk = false;
-        var dsStatus = 0;
-        var rawText = "";
-        try {
-            dsIsOk = Boolean(response.ok);
-            dsStatus = Number(response.status || 0);
-            rawText = String(response.text() || "");
-        } catch (eRead) {}
-        var dsRespTime = new Date().getTime();
-        var dsRespSec = Math.round((dsRespTime - dsReqAt) / 1000);
+        var dsIsOk = tx.isOk;
+        var dsStatus = tx.status;
+        var rawText = tx.rawText;
+        var dsRespTime = tx.respTime;
+        var dsRespSec = tx.respSec;
 
         var data = null;
         try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
         if (!dsIsOk) {
             llmRecordDailyUsage("deepseek", false, dsRespTime);
-            var msg = data && data.error && data.error.message ? String(data.error.message) : "";
+            var msg = (data && data.error && data.error.message)
+                ? String(data.error.message)
+                : (data && data.message ? String(data.message) : "");
+            if (!msg && rawText) {
+                var rawSnippet = String(rawText).replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+                if (rawSnippet) msg = rawSnippet.substring(0, 120);
+            }
             lastError = "DeepSeek [" + activeModel + "] HTTP " + dsStatus + " (" + dsRespSec + "s)" + (msg ? ": " + msg : "");
             if (dsStatus === 400 && !forceNoThinking && body.thinking) {
                 var low400 = (msg + " " + rawText).toLowerCase();
@@ -1674,19 +1814,21 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
             var isLiteModel = apiModel.indexOf("flash-lite") >= 0;
             var capLimit = isLiteModel ? 24000 : 30000;
             var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
-            var response;
-            try {
-                response = fetch(endpoint, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json",
-                        "x-goog-api-key": apiKey
-                    },
-                    body: payload,
-                    timeout: Math.min(perAttemptCap, remainingMs)
-                });
-            } catch (e) {
-                var catchTime = new Date().getTime();
+            var gemFetchOpts = {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": apiKey
+                },
+                body: payload,
+                timeout: Math.min(perAttemptCap, remainingMs)
+            };
+            var tx = llmFetchTransport(endpoint, gemFetchOpts, false);
+            if (!tx.isolated && !tx.error && !tx.isOk && (tx.status === 504 || tx.status === 0) && !tx.rawText && tx.respSec <= 1 && llmCanUseIsolatedFetch()) {
+                tx = llmFetchTransport(endpoint, gemFetchOpts, true);
+            }
+            if (tx.error) {
+                var catchTime = tx.respTime;
                 if (bucket.ts.length > 0 && bucket.ts[bucket.ts.length - 1] === reqTime) {
                     bucket.ts.pop();
                     bucket.lastAt = bucket.ts.length > 0 ? bucket.ts[bucket.ts.length - 1] : 0;
@@ -1695,7 +1837,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 if (state.stickyByBook[bookSlot] === item.fp) delete state.stickyByBook[bookSlot];
                 modelNetworkErrors++;
                 totalNetworkErrors++;
-                lastError = "Gemini [" + apiModel + "] lỗi kết nối/timeout (key #" + (keyIndex + 1) + "): " + String(e);
+                lastError = "Gemini [" + apiModel + "] lỗi kết nối/timeout (key #" + (keyIndex + 1) + "): " + tx.error;
                 if ((catchTime - reqTime) >= 18000) {
                     slowTimeoutHits++;
                     bucket.coolUntil = catchTime + 60000;
@@ -1736,21 +1878,16 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 }
                 continue;
             }
-            if (!response) {
+            if (!tx.response) {
                 lastError = "Gemini [" + apiModel + "] phản hồi rỗng từ fetch (key #" + (keyIndex + 1) + ")";
                 continue;
             }
 
-            // Đọc response trước rồi mới đo thời gian vì fetch() của vBook là lazy (chỉ thực thi mạng khi đọc ok/status/text)
-            var isOk = false;
-            var statusCode = 0;
-            var rawText = "";
-            try {
-                isOk = Boolean(response.ok);
-                statusCode = Number(response.status || 0);
-                rawText = String(response.text() || "");
-            } catch (eRead) {}
-            var respTime = new Date().getTime();
+            var response = tx.response;
+            var isOk = tx.isOk;
+            var statusCode = tx.status;
+            var rawText = tx.rawText;
+            var respTime = tx.respTime;
 
             var data = null;
             try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
@@ -1759,7 +1896,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 var effStatus = statusCode || 504;
                 pendingErrCounts[apiModel] = (pendingErrCounts[apiModel] || 0) + 1;
                 var errInfo = llmClassifyError(effStatus, rawText, data, respTime);
-                var gemRespSec = Math.round((respTime - reqTime) / 1000);
+                var gemRespSec = tx.respSec;
                 lastError = "Gemini [" + apiModel + "] HTTP " + statusCode + " (" + gemRespSec + "s, key #" + (keyIndex + 1) + "): " + errInfo.message;
 
                 if (errInfo.kind === "auth" || errInfo.kind === "server" || errInfo.kind === "not_found") {
