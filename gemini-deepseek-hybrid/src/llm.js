@@ -53,6 +53,7 @@ var LLM_MODEL_INFO = {
         apiModel: "gemini-3.8-flash",
         thinkingMode: "level",
         thinkingLevel: "LOW",
+        minThinkingLevel: "LOW",
         safeRpm: 4,
         minIntervalMs: 13000,
         cascade: ["gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -61,6 +62,7 @@ var LLM_MODEL_INFO = {
         apiModel: "gemini-3.6-flash",
         thinkingMode: "level",
         thinkingLevel: "LOW",
+        minThinkingLevel: "LOW",
         safeRpm: 4,
         minIntervalMs: 13000,
         cascade: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -69,6 +71,7 @@ var LLM_MODEL_INFO = {
         apiModel: "gemini-3.5-flash-lite",
         thinkingMode: "level",
         thinkingLevel: "MINIMAL",
+        minThinkingLevel: "MINIMAL",
         safeRpm: 12,
         minIntervalMs: 4500,
         cascade: ["gemini-3.1-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
@@ -77,6 +80,7 @@ var LLM_MODEL_INFO = {
         apiModel: "gemini-3.1-flash-lite",
         thinkingMode: "level",
         thinkingLevel: "MINIMAL",
+        minThinkingLevel: "MINIMAL",
         safeRpm: 12,
         minIntervalMs: 4500,
         cascade: ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.6-flash"]
@@ -85,6 +89,7 @@ var LLM_MODEL_INFO = {
         apiModel: "gemini-4-hydrogen",
         thinkingMode: "level",
         thinkingLevel: "LOW",
+        minThinkingLevel: "LOW",
         safeRpm: 4,
         minIntervalMs: 13000,
         cascade: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
@@ -130,7 +135,7 @@ function llmAddGeminiConfig(config) {
     };
     config[translationConfigKey("main_thinking_level")] = {
         title: "1.3b. Mức suy luận (Thinking) cho dịch chính",
-        subtitle: "balanced (Mặc định): Hydrogen/3.8/3.6 dùng MINIMAL giảm mạnh 504, Flash-Lite dùng LOW tăng mạnh độ mượt; auto: mặc định cũ; minimal/low/medium: ép mức chung cho mọi model. Lệnh phụ luôn giữ MINIMAL",
+        subtitle: "balanced (Mặc định): Hydrogen/3.8/3.6 dùng mức thấp nhất được hỗ trợ (LOW), Flash-Lite nâng lên LOW tăng độ mượt; auto: mặc định cũ; minimal/low/medium: ép mức chung (tự nâng nếu model không hỗ trợ MINIMAL). Lệnh phụ luôn giữ MINIMAL",
         "default": "balanced",
         mode: "select",
         values: ["balanced", "auto", "minimal", "low", "medium"]
@@ -314,6 +319,17 @@ function llmBuildEndpoint(apiModel) {
     return base + "/models/" + encodeURIComponent(cleanModel) + ":generateContent";
 }
 
+function llmClampThinkingLevel(level, minLevel) {
+    var req = String(level || "").toUpperCase();
+    var minL = String(minLevel || "").toUpperCase();
+    if (!req || !minL) return req || minL;
+    var rank = { MINIMAL: 0, LOW: 1, MEDIUM: 2, HIGH: 3 };
+    if (rank[req] !== undefined && rank[minL] !== undefined && rank[req] < rank[minL]) {
+        return minL;
+    }
+    return req;
+}
+
 function llmResolveThinkingConfig(apiModel, info, options) {
     if (!info) return null;
     options = options || {};
@@ -322,7 +338,8 @@ function llmResolveThinkingConfig(apiModel, info, options) {
             return { thinkingBudget: info.thinkingBudget };
         }
         if (info.thinkingMode === "level") {
-            return { thinkingLevel: options.thinkingLevel || "MINIMAL" };
+            var auxLevel = llmClampThinkingLevel(options.thinkingLevel || "MINIMAL", info.minThinkingLevel);
+            return { thinkingLevel: auxLevel };
         }
         return null;
     }
@@ -333,12 +350,13 @@ function llmResolveThinkingConfig(apiModel, info, options) {
         effLevel = mode.toUpperCase();
     } else if (mode === "balanced") {
         var isLite = String(apiModel || "").indexOf("flash-lite") >= 0;
-        effLevel = isLite ? "LOW" : "MINIMAL";
+        effLevel = isLite ? "LOW" : (info.minThinkingLevel || "LOW");
     } else {
         effLevel = info.thinkingLevel || "";
     }
 
     if (info.thinkingMode === "level") {
+        effLevel = llmClampThinkingLevel(effLevel, info.minThinkingLevel);
         return effLevel ? { thinkingLevel: effLevel } : null;
     }
     if (info.thinkingMode === "budget") {
@@ -1829,6 +1847,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
         var modelNetworkErrors = 0;
         var quotaRotations = 0;
         var modelLimitZeroHits = 0;
+        var retriedThinking400 = false;
 
         for (var i = 0; i < queue.length; i++) {
             var remainingMs = deadline - new Date().getTime();
@@ -2066,6 +2085,28 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         }
                         llmFlushDailyUsageErrors(pendingErrCounts, respTime);
                         return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
+                    }
+                }
+
+                if (errInfo.kind === "bad_request" && !retriedThinking400 && payloadObj && payloadObj.generationConfig && payloadObj.generationConfig.thinkingConfig) {
+                    var low400 = (String(errInfo.message || "") + " " + String(rawText || "")).toLowerCase();
+                    if (low400.indexOf("thinking") >= 0 && (low400.indexOf("not supported") >= 0 || low400.indexOf("unsupported") >= 0 || low400.indexOf("invalid") >= 0 || low400.indexOf("unknown") >= 0)) {
+                        retriedThinking400 = true;
+                        if (payloadObj.generationConfig.thinkingConfig.thinkingLevel === "MINIMAL") {
+                            payloadObj.generationConfig.thinkingConfig = { thinkingLevel: "LOW" };
+                        } else {
+                            delete payloadObj.generationConfig.thinkingConfig;
+                        }
+                        payload = JSON.stringify(payloadObj);
+                        if (bucket.ts.length > 0 && bucket.ts[bucket.ts.length - 1] === reqTime) {
+                            bucket.ts.pop();
+                            bucket.lastAt = bucket.ts.length > 0 ? bucket.ts[bucket.ts.length - 1] : 0;
+                            dirtyRollback = true;
+                        }
+                        if (modelAttempts > 0) modelAttempts--;
+                        if (totalAttempts > 0) totalAttempts--;
+                        i--;
+                        continue;
                     }
                 }
 

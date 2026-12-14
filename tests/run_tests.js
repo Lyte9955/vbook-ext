@@ -1647,7 +1647,7 @@ test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium)
     const bLite = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "sys", "txt", {});
     const bAux = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "sys", "txt", { isAux: true });
     const b25 = ctxBal.llmBuildBody("gemini-2.5-flash-lite", "sys", "txt", {});
-    assert.strictEqual(bHyd.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "balanced: heavy model uses MINIMAL");
+    assert.strictEqual(bHyd.payload.generationConfig.thinkingConfig.thinkingLevel, "LOW", "balanced: heavy model clamps to minThinkingLevel LOW");
     assert.strictEqual(bLite.payload.generationConfig.thinkingConfig.thinkingLevel, "LOW", "balanced: flash-lite main uses LOW");
     assert.strictEqual(bAux.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "isAux must always keep MINIMAL");
     assert.strictEqual(b25.payload.generationConfig.thinkingConfig.thinkingBudget, 512, "balanced: 2.5-flash-lite maps LOW -> 512");
@@ -1676,8 +1676,10 @@ test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium)
 
     const ctxMin = loadSandbox({ main_thinking_level: "minimal" }, {});
     ctxMin.load("llm.js");
+    assert.strictEqual(ctxMin.llmBuildBody("gemini-4-hydrogen", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "LOW", "minimal: hydrogen safely clamps to LOW");
+    assert.strictEqual(ctxMin.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "minimal: flash-lite uses MINIMAL");
     assert.strictEqual(ctxMin.llmBuildBody("gemini-2.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingBudget, 0);
-    return "1.3b thinking modes + 42s heavy cap + 4m overload cooldown OK";
+    return "1.3b thinking modes + minThinkingLevel clamp + 42s heavy cap + 4m overload cooldown OK";
 });
 
 test("53. v53: <prose_examples> injected for chapterContent vi before <glossary>/<hard_pronoun_lock>, omitted for TOC, and stripped if echoed", () => {
@@ -1718,6 +1720,49 @@ test("53. v53: <prose_examples> injected for chapterContent vi before <glossary>
     }
     assert.strictEqual(ctx.llmStripThinkTags("<prose_examples>leak</prose_examples>Bản dịch sạch."), "Bản dịch sạch.");
     return "<prose_examples> ordering + TOC omission + tag strip OK";
+});
+
+test("54. v54: Gemini HTTP 400 unsupported thinkingLevel auto-retries with LOW or stripped thinkingConfig", () => {
+    const seenLevels1 = [];
+    const ctx1 = loadSandbox(
+        { main_thinking_level: "minimal", free_tier_model_cascade: "false" },
+        {},
+        (url, opts) => {
+            const b = JSON.parse(opts.body);
+            const lv = b.generationConfig && b.generationConfig.thinkingConfig ? b.generationConfig.thinkingConfig.thinkingLevel : "NONE";
+            seenLevels1.push(lv);
+            if (lv === "MINIMAL") {
+                return { ok: false, status: 400, text: () => JSON.stringify({ error: { message: "Thinking level MINIMAL is not supported for this model. Please retry with other thinking level." } }) };
+            }
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Retry LOW OK" }] } }] }) };
+        }
+    );
+    ctx1.load("llm.js");
+    const r1 = ctx1.llmRequest(["k1"], ctx1.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 30000);
+    assert.strictEqual(r1.error, "");
+    assert.strictEqual(r1.text, "Retry LOW OK");
+    assert.deepStrictEqual(seenLevels1, ["MINIMAL", "LOW"]);
+
+    const seenLevels2 = [];
+    const ctx2 = loadSandbox(
+        { main_thinking_level: "low", free_tier_model_cascade: "false" },
+        {},
+        (url, opts) => {
+            const b = JSON.parse(opts.body);
+            const hasTc = Boolean(b.generationConfig && b.generationConfig.thinkingConfig);
+            seenLevels2.push(hasTc ? b.generationConfig.thinkingConfig.thinkingLevel : "STRIPPED");
+            if (hasTc) {
+                return { ok: false, status: 400, text: () => JSON.stringify({ error: { message: "Thinking level LOW is not supported for this model." } }) };
+            }
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Retry stripped OK" }] } }] }) };
+        }
+    );
+    ctx2.load("llm.js");
+    const r2 = ctx2.llmRequest(["k1"], ctx2.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 30000);
+    assert.strictEqual(r2.error, "");
+    assert.strictEqual(r2.text, "Retry stripped OK");
+    assert.deepStrictEqual(seenLevels2, ["LOW", "STRIPPED"]);
+    return "HTTP 400 thinkingLevel auto-retry (MINIMAL->LOW & strip) OK";
 });
 
 let passed = 0;
