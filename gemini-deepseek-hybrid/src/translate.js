@@ -474,28 +474,40 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
     var canRescue = !disableDeepSeekRescue &&
         (typeof llmReadBoolConfig === "function" ? llmReadBoolConfig("deepseek_rescue_fallback", true) : true) &&
         typeof llmHasDeepSeek === "function" && llmHasDeepSeek();
-    var gemDeadline = (canRescue && deadlineMs && (Number(deadlineMs) - reqNow) > 45000)
-        ? (Number(deadlineMs) - 25000)
+    var gemDeadline = (canRescue && deadlineMs && (Number(deadlineMs) - reqNow) > 50000)
+        ? (Number(deadlineMs) - 35000)
         : deadlineMs;
-    var gemTimeout = canRescue ? Math.min(reqTimeout, 50000) : reqTimeout;
+    var gemTimeout = canRescue ? Math.min(reqTimeout, 45000) : reqTimeout;
     var result = llmRequest(
         apiKeys,
         llmBuildBody(model, systemInstruction, text, {
             temperature: temperature,
             maxTokens: maxOutputTokens,
-            bookId: bookId
+            bookId: bookId,
+            canRescue: canRescue
         }),
         gemTimeout,
         gemDeadline
     );
+    function buildRescueBudget(rescueModelName) {
+        var defaultDsModel = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_model", DS_DEFAULT_MODEL) : DS_DEFAULT_MODEL;
+        var hasTwoDsModels = Boolean(rescueModelName && rescueModelName !== defaultDsModel);
+        var minRescueMs = hasTwoDsModels ? 70000 : 55000;
+        var nowR = new Date().getTime();
+        return {
+            timeout: Math.max(reqTimeout, minRescueMs),
+            deadlineMs: Math.max(Number(deadlineMs || 0), nowR + minRescueMs)
+        };
+    }
     if (result.error) {
         if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue(result.error, result.finishReason)) {
             var rescueModel = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
+            var rescueBudget = buildRescueBudget(rescueModel);
             var rescue = llmDeepSeekRequest(
                 systemInstruction,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModel || undefined, deadlineMs: deadlineMs },
-                reqTimeout
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModel || undefined, deadlineMs: rescueBudget.deadlineMs },
+                rescueBudget.timeout
             );
             if (!rescue.error && (rescue.finishReason === "length" || rescue.finishReason === "max_tokens")) {
                 return {
@@ -529,11 +541,12 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
     if (result.finishReason === "length" || result.finishReason === "max_tokens") {
         if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("max_tokens", "max_tokens")) {
             var rescueModelMt = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
+            var rescueBudgetMt = buildRescueBudget(rescueModelMt);
             var rescueMt = llmDeepSeekRequest(
                 systemInstruction,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelMt || undefined, deadlineMs: deadlineMs },
-                reqTimeout
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelMt || undefined, deadlineMs: rescueBudgetMt.deadlineMs },
+                rescueBudgetMt.timeout
             );
             if (!rescueMt.error && rescueMt.text && rescueMt.finishReason !== "length" && rescueMt.finishReason !== "max_tokens") {
                 var rescuedMtText = sanitizeTranslationOutput(
@@ -573,11 +586,12 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
             "). BẮT BUỘC dịch/biên tập ĐẦY ĐỦ 100% đến tận câu cuối cùng của văn bản đầu vào, tuyệt đối không bỏ sót đoạn kết.";
         if (!disableDeepSeekRescue && typeof llmShouldDeepSeekRescue === "function" && llmShouldDeepSeekRescue("truncated", "max_tokens")) {
             var rescueModelTr = typeof llmReadConfig === "function" ? llmReadConfig("deepseek_rescue_model", "") : "";
+            var rescueBudgetTr = buildRescueBudget(rescueModelTr);
             var rescueTr = llmDeepSeekRequest(
                 systemInstruction + antiTruncNote,
                 text,
-                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelTr || undefined, deadlineMs: deadlineMs },
-                reqTimeout
+                { temperature: temperature, maxTokens: maxOutputTokens, model: rescueModelTr || undefined, deadlineMs: rescueBudgetTr.deadlineMs },
+                rescueBudgetTr.timeout
             );
             if (!rescueTr.error && rescueTr.text && rescueTr.finishReason !== "length" && rescueTr.finishReason !== "max_tokens") {
                 var rescuedTrText = sanitizeTranslationOutput(

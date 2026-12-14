@@ -32,6 +32,7 @@ var LLM_COOLDOWN_AUTH_MS = 86400000;
 var LLM_COOLDOWN_SERVER_MS = 15000;
 var LLM_COOLDOWN_MODEL_DEAD_MS = 3600000;
 var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 600000;
+var LLM_COOLDOWN_MODEL_503_MS = 180000;
 var LLM_MAX_NETWORK_RETRIES = 2;
 var LLM_MAX_TOTAL_NETWORK_RETRIES = 4;
 var LLM_MAX_SERVER_RETRIES = 2;
@@ -461,14 +462,17 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         return { text: "", finishReason: "", error: "DeepSeek: hết ngân sách thời gian của chương", keyIndex: -1 };
     }
     var dsState = llmLoadState(dsStart);
+    var dsStartIdx = (dsState.dsCursor || 0) % dsKeys.length;
     var deadDsIdx = {};
     var lastError = "";
     var triedCalls = 0;
+    var forceNoThinking = false;
+    var usedThinkingRetry = false;
     for (var attempt = 0; attempt < maxAttempts; attempt++) {
         var attemptNow = new Date().getTime();
         var dsRem = dsBudget - (attemptNow - dsStart);
         if (triedCalls > 0 && dsRem < 8000) break;
-        var i = attempt % dsKeys.length;
+        var i = (dsStartIdx + attempt) % dsKeys.length;
         if (deadDsIdx[i]) continue;
         var dsFp = llmKeyFingerprint(dsKeys[i]);
         if (dsState.dsAuthDead && Number(dsState.dsAuthDead[dsFp] || 0) > attemptNow) {
@@ -479,13 +483,13 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         var activeModel = (triedCalls > 0 && dsModel !== fallbackModel) ? fallbackModel : dsModel;
         var isSlowPrimaryDs = (triedCalls === 0 && dsModel !== fallbackModel && hasFallbackAttempt && !isShortSync);
         var attemptCap = isSlowPrimaryDs
-            ? Math.min(timeout || 45000, 35000)
-            : (timeout || 50000);
+            ? (dsBudget >= 55000 ? Math.min(35000, dsBudget - 25000) : Math.min(timeout || 45000, 30000))
+            : Math.max(timeout || 55000, dsRem);
         var reqTimeout = Math.min(attemptCap, dsRem);
         if (reqTimeout < 8000) break;
 
         body.model = activeModel;
-        if (llmSupportsThinkingDisable(endpoint, activeModel)) {
+        if (!forceNoThinking && llmSupportsThinkingDisable(endpoint, activeModel)) {
             body.thinking = { type: "disabled" };
         } else {
             delete body.thinking;
@@ -493,6 +497,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
         var payload = JSON.stringify(body);
         var dsReqAt = new Date().getTime();
         triedCalls++;
+        dsState.dsCursor = (i + 1) % dsKeys.length;
         var response;
         try {
             response = fetch(endpoint, {
@@ -515,30 +520,52 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             continue;
         }
 
+        // Đọc response trước rồi mới đo thời gian vì fetch() của vBook là lazy (chỉ thực thi mạng khi đọc ok/status/text)
+        var dsIsOk = false;
+        var dsStatus = 0;
+        var rawText = "";
+        try {
+            dsIsOk = Boolean(response.ok);
+            dsStatus = Number(response.status || 0);
+            rawText = String(response.text() || "");
+        } catch (eRead) {}
         var dsRespTime = new Date().getTime();
         var dsRespSec = Math.round((dsRespTime - dsReqAt) / 1000);
-        var rawText = "";
-        try { rawText = String(response.text() || ""); } catch (eRead) {}
 
         var data = null;
         try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
-        if (!response.ok) {
+        if (!dsIsOk) {
             llmRecordDailyUsage("deepseek", false, dsRespTime);
             var msg = data && data.error && data.error.message ? String(data.error.message) : "";
-            lastError = "DeepSeek [" + activeModel + "] HTTP " + response.status + " (" + dsRespSec + "s)" + (msg ? ": " + msg : "");
-            if (DS_AUTH_STATUSES[response.status]) {
+            lastError = "DeepSeek [" + activeModel + "] HTTP " + dsStatus + " (" + dsRespSec + "s)" + (msg ? ": " + msg : "");
+            if (dsStatus === 400 && !forceNoThinking && body.thinking) {
+                var low400 = (msg + " " + rawText).toLowerCase();
+                if (low400.indexOf("thinking") >= 0 || low400.indexOf("unknown") >= 0 ||
+                    low400.indexOf("invalid") >= 0 || low400.indexOf("unsupported") >= 0 || low400.indexOf("extra") >= 0) {
+                    forceNoThinking = true;
+                    if (!usedThinkingRetry) {
+                        usedThinkingRetry = true;
+                        maxAttempts++;
+                    }
+                    continue;
+                }
+            }
+            if (DS_AUTH_STATUSES[dsStatus]) {
                 deadDsIdx[i] = true;
                 if (!dsState.dsAuthDead) dsState.dsAuthDead = {};
                 dsState.dsAuthDead[dsFp] = dsRespTime + DS_COOLDOWN_AUTH_MS;
                 llmSaveState(dsState);
                 if (typeof llmRecordError === "function") {
-                    llmRecordError("DS_AUTH", "Tạm ngắt DeepSeek key #" + (i + 1) + " 6h sau HTTP " + response.status);
+                    llmRecordError("DS_AUTH", "Tạm ngắt DeepSeek key #" + (i + 1) + " 6h sau HTTP " + dsStatus);
                 }
                 if (dsKeys.length > 1) continue;
                 return { text: "", finishReason: "", error: lastError, keyIndex: i };
             }
-            if (DS_ROTATE_STATUSES[response.status]) continue;
+            if (DS_ROTATE_STATUSES[dsStatus] || dsStatus === 0) {
+                if (dsKeys.length > 1) llmSaveState(dsState);
+                continue;
+            }
             return { text: "", finishReason: "", error: lastError, keyIndex: i };
         }
 
@@ -557,6 +584,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
             lastError = "DeepSeek [" + activeModel + "] trả về rỗng (finish=" + (finish || "none") + (hasReasoning ? ", chỉ có reasoning" : "") + ")";
             continue;
         }
+        if (dsKeys.length > 1) llmSaveState(dsState);
         llmRecordDailyUsage("deepseek", true, dsRespTime);
         return { text: text, finishReason: finish, error: "", keyIndex: i };
     }
@@ -604,8 +632,8 @@ function llmShouldDeepSeekRescue(geminiError, geminiFinishReason) {
     var fin = String(geminiFinishReason || "").toLowerCase();
     if (fin === "prohibited_content" || fin === "safety" || fin === "blocklist" || fin === "recitation" || fin === "max_tokens") return true;
     if (err.indexOf("prohibited_content") >= 0 || err.indexOf("safety") >= 0 || err.indexOf("chặn nội dung") >= 0 || err.indexOf("từ chối trả về") >= 0) return true;
-    if (err.indexOf("nội dung rỗng") >= 0 || err.indexOf("candidates rỗng") >= 0 || err.indexOf("không trả về kết quả") >= 0) return true;
-    if (err.indexOf("http 429") >= 0 || err.indexOf("hạn mức") >= 0 || err.indexOf("quota") >= 0 || err.indexOf("http 401") >= 0 || err.indexOf("http 403") >= 0 || err.indexOf("http 404") >= 0 || err.indexOf("http 408") >= 0 || err.indexOf("http 500") >= 0 || err.indexOf("http 502") >= 0 || err.indexOf("http 503") >= 0 || err.indexOf("http 504") >= 0 || err.indexOf("quá tải") >= 0 || err.indexOf("json không hợp lệ") >= 0 || err.indexOf("timeout") >= 0 || err.indexOf("lỗi kết nối") >= 0 || err.indexOf("không có gemini api key") >= 0) return true;
+    if (err.indexOf("nội dung rỗng") >= 0 || err.indexOf("candidates rỗng") >= 0 || err.indexOf("không trả về kết quả") >= 0 || err.indexOf("phản hồi rỗng") >= 0) return true;
+    if (err.indexOf("http 429") >= 0 || err.indexOf("hạn mức") >= 0 || err.indexOf("quota") >= 0 || err.indexOf("resource_exhausted") >= 0 || err.indexOf("http 401") >= 0 || err.indexOf("http 403") >= 0 || err.indexOf("http 404") >= 0 || err.indexOf("http 408") >= 0 || err.indexOf("http 500") >= 0 || err.indexOf("http 502") >= 0 || err.indexOf("http 503") >= 0 || err.indexOf("http 504") >= 0 || err.indexOf("quá tải") >= 0 || err.indexOf("overloaded") >= 0 || err.indexOf("unavailable") >= 0 || err.indexOf("high demand") >= 0 || err.indexOf("json không hợp lệ") >= 0 || err.indexOf("timeout") >= 0 || err.indexOf("timed out") >= 0 || err.indexOf("lỗi kết nối") >= 0 || err.indexOf("socket") >= 0 || err.indexOf("network") >= 0 || err.indexOf("connection") >= 0 || err.indexOf("không có gemini api key") >= 0) return true;
     return false;
 }
 
@@ -963,13 +991,14 @@ function llmNextPacificMidnightMs(now) {
 }
 
 function llmLoadState(now) {
-    var state = { cursor: 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
+    var state = { cursor: 0, dsCursor: 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
     try {
         var raw = localStorage.getItem(LLM_STATE_KEY);
         if (!raw) return state;
         var parsed = JSON.parse(String(raw));
         if (!parsed || typeof parsed !== "object") return state;
         if (typeof parsed.cursor === "number" && parsed.cursor >= 0) state.cursor = parsed.cursor;
+        if (typeof parsed.dsCursor === "number" && parsed.dsCursor >= 0) state.dsCursor = parsed.dsCursor;
         if (parsed.cursorByModel && typeof parsed.cursorByModel === "object") {
             for (var cm in parsed.cursorByModel) {
                 if (parsed.cursorByModel.hasOwnProperty(cm) && typeof parsed.cursorByModel[cm] === "number" && parsed.cursorByModel[cm] >= 0) {
@@ -1049,7 +1078,7 @@ function llmLoadState(now) {
 function llmSaveState(state) {
     try {
         var now = new Date().getTime();
-        var compact = { cursor: state.cursor || 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
+        var compact = { cursor: state.cursor || 0, dsCursor: state.dsCursor || 0, cursorByModel: {}, stickyByBook: {}, authDead: {}, dsAuthDead: {}, modelDead: {}, modelOverload: {}, buckets: {} };
         if (state.cursorByModel && typeof state.cursorByModel === "object") {
             for (var cm in state.cursorByModel) {
                 if (state.cursorByModel.hasOwnProperty(cm) && typeof state.cursorByModel[cm] === "number" && state.cursorByModel[cm] >= 0) {
@@ -1147,6 +1176,7 @@ function llmResetKeyState(clearLogs) {
         } else {
             localStorage.setItem(LLM_STATE_KEY, JSON.stringify({
                 cursor: keepCursor,
+                dsCursor: 0,
                 cursorByModel: {},
                 stickyByBook: {},
                 authDead: {},
@@ -1564,6 +1594,8 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
     var preFetchSaved = false;
     var dirtyRollback = false;
     var isAuxReq = Boolean(requestSpec && requestSpec._options && requestSpec._options.isAux);
+    var hasExternalRescue = Boolean(requestSpec && requestSpec._options && requestSpec._options.canRescue);
+    var slowTimeoutHits = 0;
 
     for (var mIdx = 0; mIdx < candidateModels.length; mIdx++) {
         var loopNow = new Date().getTime();
@@ -1572,9 +1604,10 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
         if (state.modelDead && state.modelDead[apiModel] && Number(state.modelDead[apiModel]) > loopNow) {
             continue;
         }
-        // Circuit Breaker: tạm tránh model nặng đang quá tải 503/504/timeout trong 10 phút khi còn model dự phòng
+        // Circuit Breaker: tạm tránh model đang quá tải 503/504/timeout khi còn model dự phòng hoặc có DeepSeek cứu hộ
         var ovInfo = state.modelOverload && state.modelOverload[apiModel] ? state.modelOverload[apiModel] : null;
-        if (ovInfo && Number(ovInfo.until || 0) > loopNow && mIdx < candidateModels.length - 1) {
+        if (ovInfo && Number(ovInfo.until || 0) > loopNow && (mIdx < candidateModels.length - 1 || hasExternalRescue)) {
+            if (!lastError) lastError = "Gemini [" + apiModel + "] đang tạm tránh do quá tải (Circuit Breaker)";
             continue;
         }
         var plan = llmBuildKeyPlan(apiKeys, apiModel, bookId, state, loopNow);
@@ -1639,8 +1672,8 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
 
             var hasFallbackModel = mIdx < candidateModels.length - 1;
             var isLiteModel = apiModel.indexOf("flash-lite") >= 0;
-            var capLimit = isLiteModel ? 26000 : 35000;
-            var perAttemptCap = hasFallbackModel ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
+            var capLimit = isLiteModel ? 24000 : 30000;
+            var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var response;
             try {
                 response = fetch(endpoint, {
@@ -1663,7 +1696,8 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 modelNetworkErrors++;
                 totalNetworkErrors++;
                 lastError = "Gemini [" + apiModel + "] lỗi kết nối/timeout (key #" + (keyIndex + 1) + "): " + String(e);
-                if (hasFallbackModel && (catchTime - reqTime) >= 18000 && (deadline - catchTime) >= 15000) {
+                if ((catchTime - reqTime) >= 18000) {
+                    slowTimeoutHits++;
                     bucket.coolUntil = catchTime + 60000;
                     bucket.coolReason = "timeout";
                     if (!state.modelOverload) state.modelOverload = {};
@@ -1678,15 +1712,21 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     }
                     state.modelOverload[apiModel] = curOvCatch;
                     llmSaveState(state);
-                    if (apiModel.indexOf("flash-lite") < 0) {
-                        for (var cfIdx = mIdx + 1; cfIdx < candidateModels.length; cfIdx++) {
-                            if (candidateModels[cfIdx].indexOf("flash-lite") >= 0) {
-                                mIdx = cfIdx - 1;
-                                break;
+                    if (hasExternalRescue && slowTimeoutHits >= 2) {
+                        llmFlushDailyUsageErrors(pendingErrCounts, catchTime);
+                        return { text: "", finishReason: "", error: lastError, keyIndex: -1, modelUsed: apiModel };
+                    }
+                    if (hasFallbackModel && (deadline - catchTime) >= 15000) {
+                        if (apiModel.indexOf("flash-lite") < 0) {
+                            for (var cfIdx = mIdx + 1; cfIdx < candidateModels.length; cfIdx++) {
+                                if (candidateModels[cfIdx].indexOf("flash-lite") >= 0) {
+                                    mIdx = cfIdx - 1;
+                                    break;
+                                }
                             }
                         }
+                        break;
                     }
-                    break;
                 }
                 if (modelNetworkErrors >= LLM_MAX_NETWORK_RETRIES || totalNetworkErrors >= LLM_MAX_TOTAL_NETWORK_RETRIES) {
                     llmSaveState(state);
@@ -1701,18 +1741,26 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 continue;
             }
 
-            var respTime = new Date().getTime();
+            // Đọc response trước rồi mới đo thời gian vì fetch() của vBook là lazy (chỉ thực thi mạng khi đọc ok/status/text)
+            var isOk = false;
+            var statusCode = 0;
             var rawText = "";
-            try { rawText = String(response.text() || ""); } catch (eRead) {}
+            try {
+                isOk = Boolean(response.ok);
+                statusCode = Number(response.status || 0);
+                rawText = String(response.text() || "");
+            } catch (eRead) {}
+            var respTime = new Date().getTime();
 
             var data = null;
             try { data = rawText ? JSON.parse(rawText) : null; } catch (eParse) {}
 
-            if (!response.ok) {
+            if (!isOk) {
+                var effStatus = statusCode || 504;
                 pendingErrCounts[apiModel] = (pendingErrCounts[apiModel] || 0) + 1;
-                var errInfo = llmClassifyError(response.status, rawText, data, respTime);
+                var errInfo = llmClassifyError(effStatus, rawText, data, respTime);
                 var gemRespSec = Math.round((respTime - reqTime) / 1000);
-                lastError = "Gemini [" + apiModel + "] HTTP " + response.status + " (" + gemRespSec + "s, key #" + (keyIndex + 1) + "): " + errInfo.message;
+                lastError = "Gemini [" + apiModel + "] HTTP " + statusCode + " (" + gemRespSec + "s, key #" + (keyIndex + 1) + "): " + errInfo.message;
 
                 if (errInfo.kind === "auth" || errInfo.kind === "server" || errInfo.kind === "not_found") {
                     if (bucket.ts.length > 0 && bucket.ts[bucket.ts.length - 1] === reqTime) {
@@ -1787,8 +1835,9 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     if (state.stickyByBook[bookSlot] === item.fp) {
                         delete state.stickyByBook[bookSlot];
                     }
-                    // HTTP 504/408: bật circuit breaker 10 phút; nếu đang ở model chậm -> nhảy thẳng sang flash-lite
-                    if (response.status === 504 || response.status === 408) {
+                    // HTTP 504/408/0: bật circuit breaker 10 phút; nếu đang ở model chậm -> nhảy thẳng sang flash-lite hoặc bàn giao DeepSeek
+                    if (statusCode === 504 || statusCode === 408 || statusCode === 0) {
+                        slowTimeoutHits++;
                         bucket.coolUntil = respTime + 60000;
                         bucket.coolReason = "timeout";
                         if (!state.modelOverload) state.modelOverload = {};
@@ -1803,6 +1852,10 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         }
                         state.modelOverload[apiModel] = curOv;
                         llmSaveState(state);
+                        if (hasExternalRescue && slowTimeoutHits >= 2) {
+                            llmFlushDailyUsageErrors(pendingErrCounts, respTime);
+                            return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
+                        }
                         if (hasFallbackModel && leftMs >= 12000 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                             if (apiModel.indexOf("flash-lite") < 0) {
                                 for (var fIdx = mIdx + 1; fIdx < candidateModels.length; fIdx++) {
@@ -1821,6 +1874,8 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         return { text: "", finishReason: "", error: lastError, keyIndex: keyIndex, modelUsed: apiModel };
                     }
                     if (modelServerErrors >= LLM_MAX_SERVER_RETRIES) {
+                        if (!state.modelOverload) state.modelOverload = {};
+                        state.modelOverload[apiModel] = { streak: 2, streakAt: respTime, until: respTime + LLM_COOLDOWN_MODEL_503_MS };
                         llmSaveState(state);
                         if (mIdx < candidateModels.length - 1 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                             break; // Trượt sang model dự phòng khi model hiện tại quá tải 500/502/503

@@ -1354,6 +1354,130 @@ test("47. v50: Unclosed <raw_chinese> preserves tail & missing_tail truncation t
     return "Unclosed tag safe + missing_tail auto-retry OK";
 });
 
+test("48. v51: Lazy fetch() timing measures response.text(), triggers heavy overload & reserves >=55s DeepSeek rescue", () => {
+    let now = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
+    FakeDate.now = () => now;
+    const store = {};
+    let dsTimeoutSeen = 0;
+    let gemCalls = 0;
+    const ctx = loadSandbox(
+        {
+            api_key_lines: "k1\nk2",
+            deepseek_api_key_lines: "sk-1",
+            enable_deepseek: "true",
+            deepseek_rescue_fallback: "true",
+            free_tier_model_cascade: "true"
+        },
+        store,
+        (url, opts) => {
+            if (url.includes("gitapihub")) {
+                dsTimeoutSeen = opts.timeout;
+                return {
+                    ok: true,
+                    status: 200,
+                    text: () => {
+                        now += 15000;
+                        return JSON.stringify({ choices: [{ message: { content: "Bản dịch cứu hộ DeepSeek thành công." }, finish_reason: "stop" }] });
+                    }
+                };
+            }
+            gemCalls++;
+            // Simulate vBook lazy fetch(): fetch() returns in 0ms; time advances only when reading .ok/.status/.text()
+            return {
+                get ok() { return false; },
+                get status() { return 504; },
+                text: () => {
+                    now += 26000;
+                    return "";
+                }
+            };
+        },
+        { Date: FakeDate }
+    );
+    ctx.load("translate.js");
+    const res = ctx.requestTranslation(
+        ["k1", "k2"],
+        "gemini-3.8-flash",
+        "sys",
+        "text",
+        0.2,
+        2048,
+        "b1",
+        "zh",
+        "vi",
+        "chapterContent",
+        55000,
+        "原文",
+        now + 85000,
+        false
+    );
+    assert.strictEqual(res.error, "");
+    assert.strictEqual(res.text, "Bản dịch cứu hộ DeepSeek thành công.");
+    assert.strictEqual(gemCalls, 2, "Must hand off to DeepSeek after 2 slow 504s");
+    assert.ok(dsTimeoutSeen >= 55000, "DeepSeek rescue must receive >= 55s timeout even after slow Gemini 504s");
+    const st = JSON.parse(store.gemini_ft_state_v2);
+    assert.ok(st.modelOverload["gemini-3.8-flash"] && st.modelOverload["gemini-3.8-flash"].until > now, "Heavy model 26s lazy 504 must activate overload on 1st hit");
+    const errs = JSON.parse(store.gemini_recent_errors_v1);
+    assert.ok(errs.some((e) => e.stage === "RESCUE" && e.detail.includes("(26s")), "Error log must record real elapsed seconds (26s), not 0s");
+    return "Lazy fetch timing + >=55s DeepSeek rescue OK";
+});
+
+test("49. v51: 503 overload cooldown, instant DeepSeek bypass when all Gemini overloaded, & DeepSeek key/thinking fallback", () => {
+    let now = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
+    FakeDate.now = () => now;
+    const store = {};
+    let gemCalls = 0;
+    let dsCalls = 0;
+    const seenBodies = [];
+    const ctx = loadSandbox(
+        {
+            api_key_lines: "k1\nk2",
+            deepseek_api_key_lines: "sk-1\nsk-2",
+            enable_deepseek: "true",
+            deepseek_rescue_fallback: "true",
+            free_tier_model_cascade: "false"
+        },
+        store,
+        (url, opts) => {
+            if (url.includes("gitapihub")) {
+                dsCalls++;
+                const b = JSON.parse(opts.body);
+                seenBodies.push({ auth: opts.headers.Authorization, hasThinking: "thinking" in b });
+                if (dsCalls === 1) {
+                    return { ok: false, status: 504, text: () => "" };
+                }
+                if (dsCalls === 2) {
+                    return { ok: false, status: 400, text: () => JSON.stringify({ error: { message: "Unknown parameter: thinking" } }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ message: { content: "Cứu hộ tức thì OK." }, finish_reason: "stop" }] }) };
+            }
+            gemCalls++;
+            return { ok: false, status: 503, text: () => JSON.stringify({ error: { message: "The model is overloaded." } }) };
+        },
+        { Date: FakeDate }
+    );
+    ctx.load("translate.js");
+
+    // 1st chapter: 2x HTTP 503 on gemini-3.5-flash-lite activates 3-min modelOverload, then DeepSeek rescues (504 on sk-1 -> 400 thinking on sk-2 -> retry without thinking on sk-1)
+    const r1 = ctx.requestTranslation(["k1", "k2"], "gemini-3.5-flash-lite", "sys", "text", 0.2, 2048, "b1", "zh", "vi", "chapterContent", 55000, "原文", now + 85000, false);
+    assert.strictEqual(r1.text, "Cứu hộ tức thì OK.");
+    assert.strictEqual(gemCalls, 2);
+    assert.strictEqual(dsCalls, 3);
+    assert.strictEqual(seenBodies[0].auth, "Bearer sk-1");
+    assert.strictEqual(seenBodies[1].auth, "Bearer sk-2");
+    assert.strictEqual(seenBodies[2].hasThinking, false, "400 thinking error must retry without thinking field");
+
+    // 2nd chapter while Gemini is still in 503 overload: must bypass Gemini with 0 calls and rescue immediately
+    const r2 = ctx.requestTranslation(["k1", "k2"], "gemini-3.5-flash-lite", "sys", "text", 0.2, 2048, "b1", "zh", "vi", "chapterContent", 55000, "原文", now + 85000, false);
+    assert.strictEqual(r2.text, "Cứu hộ tức thì OK.");
+    assert.strictEqual(gemCalls, 2, "Overloaded Gemini must be bypassed in 0ms when DeepSeek rescue is enabled");
+    return "503 cooldown + 0ms bypass + DeepSeek key/thinking fallback OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {
