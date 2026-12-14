@@ -29,7 +29,7 @@ function execute() {
     if (LLM_SUPPORTS_TEMPERATURE) {
         config[translationConfigKey("temperature")] = {
             title: "3.2. Temperature (độ sáng tạo)",
-            subtitle: "0.0 - 2.0; giá trị thấp (0.2) giúp bản dịch ổn định (tự bỏ qua trên Gemini 4 và 3.6+)",
+            subtitle: "0.0 - 2.0; mặc định 0.2 ổn định, có thể tăng 0.35 - 0.45 để Flash-Lite viết tự nhiên hơn (tự bỏ qua trên Gemini 4 và 3.6+)",
             "default": "0.2",
             mode: "input",
             format: "number"

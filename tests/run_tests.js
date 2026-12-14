@@ -1636,6 +1636,90 @@ test("51. v52: DeepSeek Gitapihub top-level message parsing & self-heal when mai
     return "Gitapihub error parsing + pre-poisoned self-heal OK";
 });
 
+test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium), 42s heavy cap & 4-min overload cooldown", () => {
+    const ctxBal = loadSandbox({ free_tier_model_cascade: "true" }, {}, (url, opts) => {
+        return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
+    });
+    ctxBal.load("llm.js");
+    assert.strictEqual(ctxBal.LLM_COOLDOWN_MODEL_OVERLOAD_MS, 240000, "Overload cooldown must be 4 minutes (240000ms)");
+
+    const bHyd = ctxBal.llmBuildBody("gemini-4-hydrogen", "sys", "txt", {});
+    const bLite = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "sys", "txt", {});
+    const bAux = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "sys", "txt", { isAux: true });
+    const b25 = ctxBal.llmBuildBody("gemini-2.5-flash-lite", "sys", "txt", {});
+    assert.strictEqual(bHyd.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "balanced: heavy model uses MINIMAL");
+    assert.strictEqual(bLite.payload.generationConfig.thinkingConfig.thinkingLevel, "LOW", "balanced: flash-lite main uses LOW");
+    assert.strictEqual(bAux.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "isAux must always keep MINIMAL");
+    assert.strictEqual(b25.payload.generationConfig.thinkingConfig.thinkingBudget, 512, "balanced: 2.5-flash-lite maps LOW -> 512");
+
+    let seenHeavyTimeout = 0;
+    const ctxCap = loadSandbox({ free_tier_model_cascade: "true" }, {}, (url, opts) => {
+        seenHeavyTimeout = opts.timeout;
+        return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
+    });
+    ctxCap.load("llm.js");
+    ctxCap.llmRequest(["k1"], ctxCap.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000);
+    assert.strictEqual(seenHeavyTimeout, 42000, "Heavy model timeout cap must be 42000ms");
+
+    const ctxAuto = loadSandbox({ main_thinking_level: "auto" }, {});
+    ctxAuto.load("llm.js");
+    assert.strictEqual(ctxAuto.llmBuildBody("gemini-4-hydrogen", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "LOW");
+    assert.strictEqual(ctxAuto.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    assert.strictEqual(ctxAuto.llmBuildBody("gemini-2.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingBudget, 0);
+
+    const ctxMed = loadSandbox({ main_thinking_level: "medium" }, {});
+    ctxMed.load("llm.js");
+    assert.strictEqual(ctxMed.llmBuildBody("gemini-4-hydrogen", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "MEDIUM");
+    assert.strictEqual(ctxMed.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingLevel, "MEDIUM");
+    assert.strictEqual(ctxMed.llmBuildBody("gemini-3.5-flash-lite", "s", "t", { isAux: true }).payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    assert.strictEqual(ctxMed.llmBuildBody("gemini-2.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingBudget, 1024);
+
+    const ctxMin = loadSandbox({ main_thinking_level: "minimal" }, {});
+    ctxMin.load("llm.js");
+    assert.strictEqual(ctxMin.llmBuildBody("gemini-2.5-flash-lite", "s", "t", {}).payload.generationConfig.thinkingConfig.thinkingBudget, 0);
+    return "1.3b thinking modes + 42s heavy cap + 4m overload cooldown OK";
+});
+
+test("53. v53: <prose_examples> injected for chapterContent vi before <glossary>/<hard_pronoun_lock>, omitted for TOC, and stripped if echoed", () => {
+    const promptsSeen = [];
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", use_translation_memory: "true", free_tier_eco_mode: "true" },
+        {},
+        (url, opts) => {
+            const b = JSON.parse(opts.body);
+            promptsSeen.push(b.systemInstruction.parts[0].text);
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Hắn quan sát một lượt, thoáng lộ vẻ kinh ngạc." }] } }] }) };
+        },
+        {
+            localBook: {
+                getInfo: () => ({ id: "b_v53", lastReadChapterIndex: 1 }),
+                getNames: () => ({ "林御": "Lâm Ngự" }),
+                getQtNames: () => ({}),
+                getQtVietPhrases: () => ({})
+            }
+        }
+    );
+    ctx.load("translate.js");
+    const rCh = ctx.execute("林御进行了一番观察。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "do-thi");
+    assert.strictEqual(rCh.ok, true);
+    const sysCh = promptsSeen[0];
+    const exIdx = sysCh.indexOf("<prose_examples>");
+    const glIdx = sysCh.indexOf("<glossary>");
+    const lockIdx = sysCh.lastIndexOf("<hard_pronoun_lock>");
+    assert.ok(exIdx >= 0, "chapterContent zh->vi must include <prose_examples>");
+    assert.ok(glIdx > exIdx && lockIdx > glIdx, "<prose_examples> must precede <glossary> and <hard_pronoun_lock> (last)");
+    const exBlock = sysCh.substring(exIdx, sysCh.indexOf("</prose_examples>") + 17);
+    assert.strictEqual(ctx.countForbiddenVietnamesePronouns(exBlock), 0, "<prose_examples> must contain 0 forbidden Vietnamese pronouns");
+
+    const rToc = ctx.execute("第1章 初入", "zh", "vi", "tableOfContent", "gemini-3.5-flash-lite", "do-thi");
+    assert.strictEqual(rToc.ok, true);
+    if (promptsSeen.length > 1) {
+        assert.strictEqual(promptsSeen[1].indexOf("<prose_examples>"), -1, "tableOfContent must omit <prose_examples>");
+    }
+    assert.strictEqual(ctx.llmStripThinkTags("<prose_examples>leak</prose_examples>Bản dịch sạch."), "Bản dịch sạch.");
+    return "<prose_examples> ordering + TOC omission + tag strip OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

@@ -138,6 +138,9 @@ function execute(text, from, to, source, model, style) {
         source === "chapterContent" ? "" : effectiveMemoryPrompt,
         useDedicatedQtTemplate ? { enabled: true, includeRaw: qtIncludeRaw, rawMode: qtRawMode } : null
     );
+    if (!isStandaloneBookPrompt && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
+        systemInstruction += "\n\n" + buildProsePolishExamples();
+    }
     var contextSuffix = "";
     if (source === "chapterContent" && bookId) {
         var storyState = typeof llmLoadStoryState === "function" ? llmLoadStoryState(bookId) : "";
@@ -2268,6 +2271,20 @@ function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOu
         }
     } catch (e) {}
     return { text: outLines.join("\n"), fixedCount: fixedCount };
+}
+
+function buildProsePolishExamples() {
+    return "<prose_examples>\n" +
+        "MẪU BIÊN TẬP VĂN PHONG (học nhịp câu & cách thoát convert, KHÔNG chép lại):\n" +
+        "- Convert: \"Hắn tiến hành quan sát một phen, không khỏi lộ ra một tia kinh ngạc biểu tình.\"\n" +
+        "  Chuẩn: \"Hắn quan sát một lượt, thoáng lộ vẻ kinh ngạc.\"\n" +
+        "- Convert: \"Đối với chuyện này mà nói, trong lòng ta tuy rằng có chút bất an, nhưng mà vẫn là quyết định đi tới nhìn xem.\"\n" +
+        "  Chuẩn: \"Chuyện này tuy khiến lòng ta hơi bất an, nhưng ta vẫn quyết định tới xem thử.\"\n" +
+        "- Convert: \"Chỉ thấy kia bóng đen lấy một loại cực kỳ quỷ dị tốc độ hướng về phía hắn đánh tới.\"\n" +
+        "  Chuẩn: \"Bóng đen kia lao thẳng về phía hắn với tốc độ quỷ dị.\"\n" +
+        "- Convert: \"“Ngươi cái này gia hỏa, thật là làm cho người ta không nói nên lời.” Nàng trợn mắt nhìn hắn một cái nói.\"\n" +
+        "  Chuẩn: \"“Cái tên này, thật khiến người ta cạn lời.” Nàng lườm hắn một cái.\"\n" +
+        "</prose_examples>";
 }
 
 function buildHardPronounLock() {

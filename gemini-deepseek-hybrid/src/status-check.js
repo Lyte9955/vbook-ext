@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v52");
+        lines.push("Phiên bản extension: v53");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -67,6 +67,7 @@ function execute() {
         var dsDeadNote = deadDs > 0 ? (" | Tạm ngắt 401/402/403: " + deadDs + "/" + dsKeys.length) : "";
         lines.push("DeepSeek / Gitapihub: " + dsStatusText + " (" + dsKeys.length + " key" + dsModeNote + dsDeadNote + ")");
         lines.push("Chế độ QT-Polish (dịch thô QT -> AI làm mượt): " + (qtPolishOn ? "ĐANG BẬT" : "ĐANG TẮT"));
+        lines.push("Mức suy luận dịch chính (1.3b): " + llmReadConfig("main_thinking_level", "balanced"));
 
         var hasCooling = false;
         for (var m in coolingByModel) {

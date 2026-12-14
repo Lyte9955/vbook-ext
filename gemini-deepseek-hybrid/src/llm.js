@@ -31,7 +31,7 @@ var LLM_COOLDOWN_RPM_MS = 62000;
 var LLM_COOLDOWN_AUTH_MS = 86400000;
 var LLM_COOLDOWN_SERVER_MS = 15000;
 var LLM_COOLDOWN_MODEL_DEAD_MS = 3600000;
-var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 600000;
+var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 240000;
 var LLM_COOLDOWN_MODEL_503_MS = 180000;
 var LLM_MAX_NETWORK_RETRIES = 2;
 var LLM_MAX_TOTAL_NETWORK_RETRIES = 4;
@@ -127,6 +127,13 @@ function llmAddGeminiConfig(config) {
         subtitle: "Hết RPD ở model hiện tại sẽ tự trượt sang model khác có hạn mức độc lập (4 Hydrogen → 3.8 Flash → 3.6 Flash → Flash-Lite)",
         "default": "true",
         mode: "toggle"
+    };
+    config[translationConfigKey("main_thinking_level")] = {
+        title: "1.3b. Mức suy luận (Thinking) cho dịch chính",
+        subtitle: "balanced (Mặc định): Hydrogen/3.8/3.6 dùng MINIMAL giảm mạnh 504, Flash-Lite dùng LOW tăng mạnh độ mượt; auto: mặc định cũ; minimal/low/medium: ép mức chung cho mọi model. Lệnh phụ luôn giữ MINIMAL",
+        "default": "balanced",
+        mode: "select",
+        values: ["balanced", "auto", "minimal", "low", "medium"]
     };
     config[translationConfigKey("free_tier_eco_mode")] = {
         title: "1.4. Chế độ Tiết kiệm Free Tier (Eco Mode)",
@@ -307,6 +314,47 @@ function llmBuildEndpoint(apiModel) {
     return base + "/models/" + encodeURIComponent(cleanModel) + ":generateContent";
 }
 
+function llmResolveThinkingConfig(apiModel, info, options) {
+    if (!info) return null;
+    options = options || {};
+    if (options.isAux || options.thinkingLevel) {
+        if (info.thinkingMode === "budget") {
+            return { thinkingBudget: info.thinkingBudget };
+        }
+        if (info.thinkingMode === "level") {
+            return { thinkingLevel: options.thinkingLevel || "MINIMAL" };
+        }
+        return null;
+    }
+
+    var mode = String(llmReadConfig("main_thinking_level", "balanced") || "balanced").trim().toLowerCase();
+    var effLevel = "";
+    if (mode === "minimal" || mode === "low" || mode === "medium" || mode === "high") {
+        effLevel = mode.toUpperCase();
+    } else if (mode === "balanced") {
+        var isLite = String(apiModel || "").indexOf("flash-lite") >= 0;
+        effLevel = isLite ? "LOW" : "MINIMAL";
+    } else {
+        effLevel = info.thinkingLevel || "";
+    }
+
+    if (info.thinkingMode === "level") {
+        return effLevel ? { thinkingLevel: effLevel } : null;
+    }
+    if (info.thinkingMode === "budget") {
+        if (mode === "auto") {
+            return { thinkingBudget: info.thinkingBudget };
+        }
+        var budget = info.thinkingBudget;
+        if (effLevel === "MINIMAL") budget = 0;
+        else if (effLevel === "LOW") budget = 512;
+        else if (effLevel === "MEDIUM") budget = 1024;
+        else if (effLevel === "HIGH") budget = 2048;
+        return { thinkingBudget: budget };
+    }
+    return null;
+}
+
 function llmCreatePayloadForModel(apiModel, presetInfo, isCustom, systemPrompt, userText, options) {
     options = options || {};
     var generationConfig = {
@@ -322,10 +370,9 @@ function llmCreatePayloadForModel(apiModel, presetInfo, isCustom, systemPrompt, 
 
     var info = presetInfo || LLM_MODEL_INFO[apiModel] || null;
     if (!isCustom && info) {
-        if (info.thinkingMode === "budget") {
-            generationConfig.thinkingConfig = { thinkingBudget: info.thinkingBudget };
-        } else if (info.thinkingMode === "level" && (options.thinkingLevel || info.thinkingLevel)) {
-            generationConfig.thinkingConfig = { thinkingLevel: options.thinkingLevel || info.thinkingLevel };
+        var thinkingCfg = llmResolveThinkingConfig(apiModel, info, options);
+        if (thinkingCfg) {
+            generationConfig.thinkingConfig = thinkingCfg;
         }
     }
 
@@ -746,8 +793,8 @@ function llmStripThinkTags(text) {
         .replace(/^\s*<(?:think|thought|reasoning)\b[^>]*>[\s\S]*$/i, "")
         .replace(/<raw_chinese\b[^>]*>[\s\S]*?<\/raw_chinese\s*>/gi, "")
         .replace(/<raw_chinese\b[^>]*>[^\r\n]*/gi, "")
-        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|raw_chinese|qt_draft)\b[^>]*>/gi, "")
+        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|raw_chinese|qt_draft)\b[^>]*>/gi, "")
         .trim();
 }
 
@@ -1812,7 +1859,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
 
             var hasFallbackModel = mIdx < candidateModels.length - 1;
             var isLiteModel = apiModel.indexOf("flash-lite") >= 0;
-            var capLimit = isLiteModel ? 24000 : 30000;
+            var capLimit = isLiteModel ? 24000 : 42000;
             var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var gemFetchOpts = {
                 method: "POST",
