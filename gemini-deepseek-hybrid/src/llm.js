@@ -3,7 +3,7 @@ var LLM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 var LLM_DEFAULT_MODEL = "gemini-3.5-flash-lite";
 var LLM_ANALYSIS_MODEL = "gemini-3.5-flash-lite";
 var LLM_SUPPORTS_TEMPERATURE = true;
-var LLM_TEMPERATURE_NOTE = "; một số model Gemini 3.6+/4 sẽ tự tối ưu";
+var LLM_TEMPERATURE_NOTE = "; Gemini 3.x/4 khi bật suy luận sẽ tự tối ưu";
 
 var DS_DEFAULT_ENDPOINT = "https://api.gitapihub.com/v1/chat/completions";
 var DS_DEFAULT_MODEL = "deepseek-flash";
@@ -378,20 +378,28 @@ function llmCreatePayloadForModel(apiModel, presetInfo, isCustom, systemPrompt, 
     var generationConfig = {
         maxOutputTokens: options.maxTokens || 8192
     };
-    var omitTemp = /^gemini-(?:4|3\.[6-9])/i.test(String(apiModel || ""));
+    var info = presetInfo || LLM_MODEL_INFO[apiModel] || null;
+    var thinkingCfg = null;
+    if (!isCustom && info) {
+        thinkingCfg = llmResolveThinkingConfig(apiModel, info, options);
+        if (thinkingCfg) {
+            generationConfig.thinkingConfig = thinkingCfg;
+        }
+    }
+
+    var hasActiveThinking = Boolean(
+        thinkingCfg && (
+            (thinkingCfg.thinkingLevel && String(thinkingCfg.thinkingLevel).toUpperCase() !== "MINIMAL") ||
+            (thinkingCfg.thinkingBudget !== undefined && Number(thinkingCfg.thinkingBudget) > 0)
+        )
+    );
+    var omitTemp = /^gemini-(?:4|3\.[6-9])/i.test(String(apiModel || "")) ||
+        (/^gemini-3\./i.test(String(apiModel || "")) && hasActiveThinking);
     if (!omitTemp && options.temperature !== undefined && !isNaN(options.temperature)) {
         generationConfig.temperature = options.temperature;
     }
     if (options.json) {
         generationConfig.responseMimeType = "application/json";
-    }
-
-    var info = presetInfo || LLM_MODEL_INFO[apiModel] || null;
-    if (!isCustom && info) {
-        var thinkingCfg = llmResolveThinkingConfig(apiModel, info, options);
-        if (thinkingCfg) {
-            generationConfig.thinkingConfig = thinkingCfg;
-        }
     }
 
     var payload = {

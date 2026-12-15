@@ -332,6 +332,10 @@ function execute(text, from, to, source, model, style) {
         }
     }
 
+    if (source === "chapterContent" && to === "vi" && isChineseSource(text, from) && memoryContext.bookLocked) {
+        finalText = repairDuplicatedSyllableNames(finalText, text, qtDraftText, memoryContext.bookLocked);
+    }
+
     if (source === "chapterContent" && bookId && to === "vi" && isChineseSource(text, from)) {
         qtPromotePendingTerms(bookId, text);
     }
@@ -1381,12 +1385,146 @@ function sanitizeTranslationOutput(text, original, to) {
         out = out.replace(/[ \t]{2,}/g, " ");
         out = out.replace(/[ \t]+\n/g, "\n").replace(/\n[ \t]+/g, "\n");
         out = out.replace(/\n{3,}/g, "\n\n");
+        out = dedupConsecutiveRepetitions(out, original);
 
         out = out.replace(/\uE000(\d+)\uE001/g, function (_, idx) {
             return stash[parseInt(idx, 10)] || "";
         });
     }
     return out.trim();
+}
+
+function dedupConsecutiveRepetitions(text, original) {
+    var src = String(text || "");
+    if (src.length < 40) return src;
+
+    var origHasDupLine = false;
+    if (original) {
+        var oLines = String(original).replace(/\r\n?/g, "\n").split("\n");
+        var prevOrig = "";
+        for (var oi = 0; oi < oLines.length; oi++) {
+            var curOrig = oLines[oi].trim();
+            if (!curOrig) continue;
+            if (curOrig.length >= 6 && curOrig === prevOrig) {
+                origHasDupLine = true;
+                break;
+            }
+            prevOrig = curOrig;
+        }
+    }
+
+    var lines = src.split("\n");
+    var outLines = [];
+    var prevNonEmptyNorm = "";
+    var sentenceRe = /[^.!?\u2026\n]+(?:[.!?\u2026]+[\u201D"'\)\]\u3011]*)(?:\s+|$)|[^.!?\u2026\n]+$/g;
+
+    for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        var trimmed = line.trim();
+        if (!trimmed) {
+            outLines.push(line);
+            continue;
+        }
+
+        if (trimmed.length >= 45) {
+            var segs = trimmed.match(sentenceRe);
+            if (segs && segs.length >= 2) {
+                var keptSegs = [];
+                var prevSegNorm = "";
+                for (var s = 0; s < segs.length; s++) {
+                    var seg = segs[s];
+                    var segNorm = seg.trim().replace(/\s+/g, " ");
+                    var segWords = segNorm ? segNorm.split(/\s+/).length : 0;
+                    if (segNorm.length >= 22 && segWords >= 5 && segNorm === prevSegNorm) {
+                        continue;
+                    }
+                    keptSegs.push(seg.trim());
+                    prevSegNorm = segNorm;
+                }
+                if (keptSegs.length < segs.length) {
+                    line = keptSegs.join(" ");
+                    trimmed = line.trim();
+                }
+            }
+        }
+
+        var lineNorm = trimmed.replace(/\s+/g, " ");
+        if (!origHasDupLine && lineNorm.length >= 18 && lineNorm === prevNonEmptyNorm) {
+            continue;
+        }
+        prevNonEmptyNorm = lineNorm;
+        outLines.push(line);
+    }
+
+    return outLines.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+function escapeRegExpLiteral(str) {
+    return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function repairDuplicatedSyllableNames(text, original, qtDraft, bookLocked) {
+    var out = String(text || "");
+    if (!out || !bookLocked) return out;
+    var origStr = String(original || "");
+    var qtLower = String(qtDraft || "").toLowerCase();
+    var upperStartRe = new RegExp("^[" + SAN_UPPER_CHARS + "]");
+    var byFirst = {};
+    var allTargetsLower = [];
+
+    for (var k in bookLocked) {
+        if (!Object.prototype.hasOwnProperty.call(bookLocked, k)) continue;
+        var srcKey = String(k || "").trim();
+        var tgtVal = String(bookLocked[k] || "").trim().replace(/\s+/g, " ");
+        if (!srcKey || !tgtVal) continue;
+        allTargetsLower.push(tgtVal.toLowerCase());
+        if (origStr.indexOf(srcKey) < 0) continue;
+        var parts = tgtVal.split(" ");
+        if (parts.length !== 2) continue;
+        var first = parts[0];
+        var second = parts[1];
+        if (!first || !second || first === second) continue;
+        if (first.length < 2 || second.length < 2) continue;
+        if (!upperStartRe.test(first) || !upperStartRe.test(second)) continue;
+        if (!byFirst[first]) byFirst[first] = [];
+        var seenFull = false;
+        for (var ci = 0; ci < byFirst[first].length; ci++) {
+            if (byFirst[first][ci].full === tgtVal) {
+                seenFull = true;
+                break;
+            }
+        }
+        if (!seenFull) {
+            byFirst[first].push({ src: srcKey, first: first, full: tgtVal });
+        }
+    }
+
+    for (var fKey in byFirst) {
+        if (!Object.prototype.hasOwnProperty.call(byFirst, fKey)) continue;
+        var cands = byFirst[fKey];
+        if (cands.length !== 1) continue;
+        var cand = cands[0];
+        var dupName = cand.first + " " + cand.first;
+        if (out.indexOf(dupName) < 0) continue;
+        var dupLower = dupName.toLowerCase();
+        if (qtLower && qtLower.indexOf(dupLower) >= 0) continue;
+
+        var targetConflict = false;
+        for (var ti = 0; ti < allTargetsLower.length; ti++) {
+            if (allTargetsLower[ti].indexOf(dupLower) >= 0) {
+                targetConflict = true;
+                break;
+            }
+        }
+        if (targetConflict) continue;
+
+        var firstHan = cand.src.charAt(0);
+        if (firstHan && origStr.indexOf(firstHan + firstHan) >= 0) continue;
+
+        var dupRe = new RegExp("(^|[^" + SAN_LATIN_CHARS + "])" + escapeRegExpLiteral(dupName) + "(?=$|[^" + SAN_LATIN_CHARS + "])", "g");
+        out = out.replace(dupRe, "$1" + cand.full);
+    }
+    return out;
 }
 
 function copyPlainMap(dict) {

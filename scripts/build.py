@@ -47,7 +47,7 @@ def bump_version():
     return new_ver
 
 
-def run_checks():
+def run_checks(require_vbook=False):
     js_files = sorted(fn for fn in os.listdir(SRC_DIR) if fn.endswith(".js"))
     for fn in js_files:
         subprocess.run(["node", "--check", os.path.join(SRC_DIR, fn)], check=True)
@@ -55,6 +55,12 @@ def run_checks():
 
     test_file = os.path.join(ROOT, "tests", "run_tests.js")
     subprocess.run(["node", test_file], check=True)
+
+    engine_test_file = os.path.join(ROOT, "tests", "run_vbook_engine_tests.py")
+    cmd = [sys.executable, engine_test_file]
+    if require_vbook:
+        cmd.append("--require-vbook")
+    subprocess.run(cmd, check=True)
 
 
 def pack_zip():
@@ -75,11 +81,12 @@ def pack_zip():
 def main():
     parser = argparse.ArgumentParser(description="Build & test vBook Gemini + DeepSeek Hybrid extension.")
     parser.add_argument("--bump", action="store_true", help="Increment extension version by +1 before building.")
+    parser.add_argument("--require-vbook", action="store_true", help="Fail if vBook Desktop QuickJS runtime is unavailable.")
     args = parser.parse_args()
 
     if args.bump:
         bump_version()
-    run_checks()
+    run_checks(require_vbook=args.require_vbook)
     pack_zip()
 
 

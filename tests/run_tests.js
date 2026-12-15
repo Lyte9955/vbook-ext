@@ -1765,6 +1765,67 @@ test("54. v54: Gemini HTTP 400 unsupported thinkingLevel auto-retries with LOW o
     return "HTTP 400 thinkingLevel auto-retry (MINIMAL->LOW & strip) OK";
 });
 
+test("55. v55: Gemini 3.x flash-lite omits temperature when thinking is active (LOW/MEDIUM), preserves it when MINIMAL", () => {
+    const ctxBal = loadSandbox({ main_thinking_level: "balanced" }, {});
+    ctxBal.load("llm.js");
+    const bLiteLow = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "s", "t", { temperature: 0.35 });
+    const bLiteAux = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "s", "t", { temperature: 0.35, isAux: true });
+    assert.strictEqual(bLiteLow.payload.generationConfig.thinkingConfig.thinkingLevel, "LOW");
+    assert.strictEqual(bLiteLow.payload.generationConfig.temperature, undefined, "3.5-flash-lite with LOW thinking must omit temperature");
+    assert.strictEqual(bLiteAux.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    assert.strictEqual(bLiteAux.payload.generationConfig.temperature, 0.35, "3.5-flash-lite with MINIMAL thinking (isAux) keeps temperature");
+
+    const ctxAuto = loadSandbox({ main_thinking_level: "auto" }, {});
+    ctxAuto.load("llm.js");
+    const bLiteMin = ctxAuto.llmBuildBody("gemini-3.5-flash-lite", "s", "t", { temperature: 0.35 });
+    assert.strictEqual(bLiteMin.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL");
+    assert.strictEqual(bLiteMin.payload.generationConfig.temperature, 0.35, "auto mode (MINIMAL) keeps temperature");
+    return "Gemini 3.x thinking temperature guard OK";
+});
+
+test("56. v55: Anti-repetition dedups consecutive sentences/lines & repairs duplicated-syllable names safely", () => {
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", use_translation_memory: "true" },
+        {},
+        () => ({
+            ok: true,
+            status: 200,
+            text: () => JSON.stringify({
+                candidates: [{
+                    finishReason: "STOP",
+                    content: {
+                        parts: [{
+                            text: "Lâm Lâm cau mày nhìn về phía cánh cửa sắt. Lâm Lâm cau mày nhìn về phía cánh cửa sắt.\n\n“Không! Không!”\n\nHắn bước nhanh qua hành lang tối đen như mực.\nHắn bước nhanh qua hành lang tối đen như mực."
+                        }]
+                    }
+                }]
+            })
+        }),
+        {
+            localBook: {
+                getInfo: () => ({ id: "b_v55", lastReadChapterIndex: 1 }),
+                getNames: () => ({ "林御": "Lâm Ngự" }),
+                getQtNames: () => ({}),
+                getQtVietPhrases: () => ({})
+            }
+        }
+    );
+    ctx.load("translate.js");
+    const res = ctx.execute("林御皱眉看向铁门。\n“不！不！”\n他快步穿过漆黑的走廊。", "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(res.ok, true);
+    assert.strictEqual(
+        res.data,
+        "Lâm Ngự cau mày nhìn về phía cánh cửa sắt.\n\n“Không! Không!”\n\nHắn bước nhanh qua hành lang tối đen như mực."
+    );
+
+    // Safety guard: do NOT touch Lâm Lâm if original contains 林林 or another Lâm-surnamed character appears in chapter
+    const safeOrig = ctx.repairDuplicatedSyllableNames("Lâm Lâm cười nói.", "林林笑着说，林御点头。", "", { "林御": "Lâm Ngự" });
+    assert.strictEqual(safeOrig, "Lâm Lâm cười nói.");
+    const safeAmbiguous = ctx.repairDuplicatedSyllableNames("Lâm Lâm cười nói.", "林御和林风来了。", "", { "林御": "Lâm Ngự", "林风": "Lâm Phong" });
+    assert.strictEqual(safeAmbiguous, "Lâm Lâm cười nói.");
+    return "Sentence/line dedup + safe duplicated-syllable name repair OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {
