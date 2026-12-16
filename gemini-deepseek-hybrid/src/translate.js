@@ -103,9 +103,11 @@ function execute(text, from, to, source, model, style) {
                     if (inlineBuilt) {
                         inputForModel = inlineBuilt.text;
                         qtRawMode = inlineBuilt.mode;
-                    } else if (qtHanRatio >= 0.08) {
-                        qtIncludeRaw = true;
-                        qtRawMode = "full";
+                    } else if (qtHanRatio >= 0.15) {
+                        usedQtPolish = false;
+                        qtDraftText = "";
+                        inputForModel = text;
+                        qtRawMode = "none";
                     } else {
                         inputForModel = qtDraft;
                     }
@@ -142,9 +144,10 @@ function execute(text, from, to, source, model, style) {
         systemInstruction += "\n\n" + buildProsePolishExamples();
     }
     var contextSuffix = "";
+    var contextBridge = "";
     if (source === "chapterContent" && bookId) {
         var storyState = typeof llmLoadStoryState === "function" ? llmLoadStoryState(bookId) : "";
-        var contextBridge = typeof llmLoadContextBridge === "function" ? llmLoadContextBridge(bookId) : "";
+        contextBridge = typeof llmLoadContextBridge === "function" ? llmLoadContextBridge(bookId) : "";
         if (storyState) {
             contextSuffix += "\n\n<story_state>\nTRẠNG THÁI MẠCH TRUYỆN & XƯNG HÔ HIỆN TẠI (chỉ dùng để bám ngữ cảnh, KHÔNG dịch lại; nếu tên riêng/thuật ngữ khác <glossary> bên dưới thì bắt buộc dùng theo <glossary>):\n" + storyState + "\n</story_state>";
         }
@@ -232,6 +235,7 @@ function execute(text, from, to, source, model, style) {
     }
 
     // 1b. Kiểm tra lọt đại từ tiếng Việt bị cấm sau khi dịch (ưu tiên vá theo từng dòng vi phạm để tiết kiệm 85-90% token)
+    var beforePostFixes = finalText;
     if (hardPronounTail && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
         var leakCount = countForbiddenVietnamesePronouns(finalText);
         if (leakCount >= 3) {
@@ -332,8 +336,16 @@ function execute(text, from, to, source, model, style) {
         }
     }
 
+    if (finalText !== beforePostFixes) {
+        finalText = dedupConsecutiveRepetitions(finalText, text);
+    }
+
     if (source === "chapterContent" && to === "vi" && isChineseSource(text, from) && memoryContext.bookLocked) {
         finalText = repairDuplicatedSyllableNames(finalText, text, qtDraftText, memoryContext.bookLocked);
+    }
+
+    if (source === "chapterContent" && contextBridge) {
+        finalText = stripLeadingContextEcho(finalText, contextBridge, qtDraftText);
     }
 
     if (source === "chapterContent" && bookId && to === "vi" && isChineseSource(text, from)) {
@@ -717,57 +729,30 @@ function buildSelectiveQtPolishInput(rawText, qtDraft) {
             rawLines = rawParas;
             qtLines = qtParas;
         } else {
-            var annotatedFuzzyChars = 0;
-            var fuzzyOut = [];
-            for (var fi = 0; fi < qtLines.length; fi++) {
-                var fqLine = qtLines[fi];
-                if (containsChinese(fqLine)) {
-                    var frags = fqLine.match(HAN_FRAGMENT_RE) || [];
-                    var bestFrag = "";
-                    for (var fgi = 0; fgi < frags.length; fgi++) {
-                        if (frags[fgi].length > bestFrag.length) bestFrag = frags[fgi];
-                    }
-                    var matchedRaw = "";
-                    if (bestFrag) {
-                        var approxIdx = Math.round(fi * rawParas.length / Math.max(1, qtLines.length));
-                        var bestDist = 999999;
-                        for (var rpi = 0; rpi < rawParas.length; rpi++) {
-                            if (rawParas[rpi].indexOf(bestFrag) >= 0) {
-                                var dist = Math.abs(rpi - approxIdx);
-                                if (dist < bestDist) {
-                                    bestDist = dist;
-                                    matchedRaw = String(rawParas[rpi]).trim();
-                                }
-                            }
-                        }
-                    }
-                    if (matchedRaw) {
-                        annotatedFuzzyChars += matchedRaw.length;
-                        fuzzyOut.push(fqLine + " <raw_chinese>" + matchedRaw + "</raw_chinese>");
-                        continue;
-                    }
-                }
-                fuzzyOut.push(fqLine);
-            }
-            if (annotatedFuzzyChars === 0 || annotatedFuzzyChars > rawNorm.length * 0.65) return null;
-            return { text: fuzzyOut.join("\n"), mode: "inline" };
+            var mismatchRatio = countChinese(qtNorm) / Math.max(1, countChinese(rawNorm));
+            if (mismatchRatio >= 0.15) return null;
+            return { text: qtDraft, mode: "none" };
         }
     }
-    var annotatedRawChars = 0;
+    var replacedRawChars = 0;
     var outLines = [];
     for (var i = 0; i < qtLines.length; i++) {
         var qLine = qtLines[i];
-        if (containsChinese(qLine) && rawLines[i] && containsChinese(rawLines[i])) {
+        var qHan = countChinese(qLine);
+        if (qHan > 0 && rawLines[i]) {
             var cleanRaw = String(rawLines[i]).trim();
-            annotatedRawChars += cleanRaw.length;
-            outLines.push(qLine + " <raw_chinese>" + cleanRaw + "</raw_chinese>");
-        } else {
-            outLines.push(qLine);
+            var rHan = countChinese(cleanRaw);
+            if (rHan > 0 && (qHan >= 6 || (qHan / rHan) >= 0.30)) {
+                replacedRawChars += cleanRaw.length;
+                outLines.push(cleanRaw);
+                continue;
+            }
         }
+        outLines.push(qLine);
     }
-    if (annotatedRawChars === 0) return { text: qtDraft, mode: "none" };
-    if (annotatedRawChars > rawNorm.length * 0.65) return null;
-    return { text: outLines.join("\n"), mode: "inline" };
+    if (replacedRawChars === 0) return { text: qtDraft, mode: "none" };
+    if (replacedRawChars > rawNorm.length * 0.65) return null;
+    return { text: outLines.join("\n"), mode: "mixed" };
 }
 
 function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
@@ -782,6 +767,7 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
     var lines = [];
     var lockedTargets = [];
     var lockedSeen = {};
+    var handledRawSrc = {};
     var chars = 0;
     var qtProbes = 0;
 
@@ -795,6 +781,7 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
     var entries = memoryContext.entries || [];
     for (var i = 0; i < entries.length; i++) {
         var e = entries[i];
+        if (e.rawSource) handledRawSrc[e.rawSource] = true;
         var rawInInput = e.rawSource && inputStr.indexOf(e.rawSource) >= 0;
         var isName = (e.kind === "character" || e.kind === "place" || e.kind === "organization" || e.kind === "name");
         var exactMatch = inputStr.indexOf(e.target) >= 0;
@@ -843,6 +830,21 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
         var qtTgt = String(qtBookTargets[qi] || "").trim();
         if (qtTgt && inputLower.indexOf(qtTgt.toLowerCase()) >= 0) {
             pushLockedTarget(qtTgt);
+        }
+    }
+
+    if (containsChinese(inputStr) && memoryContext.bookLocked) {
+        for (var bSrc in memoryContext.bookLocked) {
+            if (!Object.prototype.hasOwnProperty.call(memoryContext.bookLocked, bSrc)) continue;
+            if (handledRawSrc[bSrc] || !containsChinese(bSrc) || inputStr.indexOf(bSrc) < 0) continue;
+            var bTgt = oneLine(memoryContext.bookLocked[bSrc]);
+            if (!bTgt || containsChinese(bTgt)) continue;
+            var bLine = "- " + oneLine(bSrc) + " => " + bTgt + " [name]";
+            if (bLine.length > MAX_MEMORY_LINE_CHARS) bLine = bLine.substring(0, MAX_MEMORY_LINE_CHARS - 3) + "...";
+            if (chars + bLine.length > MAX_MEMORY_PROMPT_CHARS && lines.length > 0) break;
+            lines.push(bLine);
+            chars += bLine.length + 1;
+            handledRawSrc[bSrc] = true;
         }
     }
 
@@ -1394,13 +1396,245 @@ function sanitizeTranslationOutput(text, original, to) {
     return out.trim();
 }
 
+var DEDUP_NON_WORD_RE = new RegExp("[^0-9" + SAN_LATIN_CHARS + "]+", "g");
+var DEDUP_LOWER_START_RE = new RegExp("^[" + SAN_LOWER_CHARS + "]");
+var DEDUP_UPPER_START_RE = new RegExp("^[" + SAN_UPPER_CHARS + "]");
+var DEDUP_CONTRAST_WORDS = {
+    "trái": 1, "phải": 1, "trên": 1, "dưới": 1, "trước": 1, "sau": 1, "trong": 1, "ngoài": 1,
+    "đông": 1, "tây": 1, "nam": 1, "bắc": 1, "sáng": 1, "tối": 1, "ngày": 1, "đêm": 1,
+    "đầu": 1, "cuối": 1, "lên": 1, "xuống": 1, "vào": 1, "ra": 1,
+    "một": 1, "hai": 1, "ba": 1, "bốn": 1, "năm": 1, "sáu": 1, "bảy": 1, "tám": 1, "chín": 1, "mười": 1,
+    "nhất": 1, "nhì": 1, "tư": 1, "thứ": 1,
+    "ta": 1, "ngươi": 1, "ngài": 1, "hắn": 1, "nàng": 1, "cô": 1, "y": 1, "gã": 1, "lão": 1, "họ": 1
+};
+var DEDUP_NEG_WORDS = {
+    "không": 1, "chưa": 1, "chẳng": 1, "đừng": 1, "chớ": 1, "phi": 1, "vô": 1
+};
+
+function dedupNormalizeKey(str) {
+    return String(str || "")
+        .toLowerCase()
+        .replace(DEDUP_NON_WORD_RE, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function dedupSplitSentences(line) {
+    var s = String(line || "");
+    var len = s.length;
+    var segs = [];
+    var start = 0;
+    var i = 0;
+    while (i < len) {
+        var ch = s.charAt(i);
+        if (ch === "." || ch === "!" || ch === "?" || ch === "\u2026") {
+            var pStart = i;
+            var pEnd = i + 1;
+            while (pEnd < len) {
+                var nc = s.charAt(pEnd);
+                if (nc === "." || nc === "!" || nc === "?" || nc === "\u2026") {
+                    pEnd++;
+                } else {
+                    break;
+                }
+            }
+            var dotCount = pEnd - pStart;
+            if (ch === "." && dotCount === 1 && pStart > 0 && pEnd < len) {
+                var prevC = s.charAt(pStart - 1);
+                var nextC = s.charAt(pEnd);
+                if (prevC >= "0" && prevC <= "9" && nextC >= "0" && nextC <= "9") {
+                    i = pEnd;
+                    continue;
+                }
+            }
+            var cEnd = pEnd;
+            while (cEnd < len) {
+                var cc = s.charAt(cEnd);
+                if (cc === "\u201D" || cc === '"' || cc === "'" || cc === "\u2019" || cc === ")" || cc === "]" || cc === "\u3011") {
+                    cEnd++;
+                } else {
+                    break;
+                }
+            }
+            var wsStart = cEnd;
+            var wsEnd = cEnd;
+            while (wsEnd < len) {
+                var wc = s.charAt(wsEnd);
+                if (wc === " " || wc === "\t") {
+                    wsEnd++;
+                } else {
+                    break;
+                }
+            }
+            var atEnd = wsEnd >= len;
+            var hasWs = wsEnd > wsStart;
+            if (atEnd || hasWs) {
+                var isEllipsis = (ch === "\u2026") || (ch === "." && dotCount >= 2);
+                if (isEllipsis && !atEnd) {
+                    var afterChar = s.charAt(wsEnd);
+                    if (DEDUP_LOWER_START_RE.test(afterChar)) {
+                        i = wsEnd;
+                        continue;
+                    }
+                }
+                var piece = s.substring(start, cEnd).trim();
+                if (piece) segs.push(piece);
+                start = wsEnd;
+                i = wsEnd;
+                continue;
+            }
+            i = pEnd;
+            continue;
+        }
+        i++;
+    }
+    if (start < len) {
+        var tail = s.substring(start).trim();
+        if (tail) segs.push(tail);
+    }
+    return segs;
+}
+
+function dedupIsProtectedShort(seg, norm, words) {
+    if (!norm) return true;
+    if (words.length < 3 || norm.length < 12) return true;
+    if (words.length <= 3 && norm.length < 15) return true;
+    if (/[!?]/.test(String(seg || "")) && words.length < 5 && norm.length < 24) return true;
+    return false;
+}
+
+function dedupExtractSignature(seg, words) {
+    var nums = String(seg || "").match(/\d+/g) || [];
+    var negCount = 0;
+    for (var wi = 0; wi < words.length; wi++) {
+        if (DEDUP_NEG_WORDS[words[wi]]) negCount++;
+    }
+    var rawTokens = String(seg || "").trim().split(/\s+/);
+    var caps = [];
+    for (var ti = 1; ti < rawTokens.length; ti++) {
+        var tk = rawTokens[ti];
+        if (!tk) continue;
+        var prevTk = rawTokens[ti - 1];
+        if (/^[\u201C"'\(\[\u3010]/.test(tk) || /[.!?\u2026\u201C"'\(\[\u3010]$/.test(prevTk)) continue;
+        var cleanTk = tk.replace(/^[^0-9A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+|[^0-9A-Za-z\u00C0-\u024F\u1E00-\u1EFF]+$/g, "");
+        if (cleanTk.length >= 2 && DEDUP_UPPER_START_RE.test(cleanTk)) {
+            caps.push(cleanTk.toLowerCase());
+        }
+    }
+    return {
+        nums: nums.join(","),
+        negCount: negCount,
+        caps: caps.join(",")
+    };
+}
+
+function dedupAreSimilarSentences(segA, segB, allowNearDup) {
+    var normA = dedupNormalizeKey(segA);
+    var normB = dedupNormalizeKey(segB);
+    if (!normA || !normB) return false;
+    var wordsA = normA.split(" ");
+    var wordsB = normB.split(" ");
+    if (normA === normB) {
+        return !dedupIsProtectedShort(segA, normA, wordsA);
+    }
+    if (!allowNearDup) return false;
+    if (wordsA.length < 6 || wordsB.length < 6 || normA.length < 26 || normB.length < 26) return false;
+    var minLen = Math.min(wordsA.length, wordsB.length);
+    var maxLen = Math.max(wordsA.length, wordsB.length);
+    if ((minLen / maxLen) < 0.72) return false;
+
+    var sigA = dedupExtractSignature(segA, wordsA);
+    var sigB = dedupExtractSignature(segB, wordsB);
+    if (sigA.nums !== sigB.nums || sigA.negCount !== sigB.negCount || sigA.caps !== sigB.caps) {
+        return false;
+    }
+
+    var mapA = {};
+    var mapB = {};
+    var i;
+    for (i = 0; i < wordsA.length; i++) mapA[wordsA[i]] = (mapA[wordsA[i]] || 0) + 1;
+    for (i = 0; i < wordsB.length; i++) mapB[wordsB[i]] = (mapB[wordsB[i]] || 0) + 1;
+
+    var inter = 0;
+    var w;
+    for (w in mapA) {
+        if (!Object.prototype.hasOwnProperty.call(mapA, w)) continue;
+        if (mapB[w]) {
+            inter += Math.min(mapA[w], mapB[w]);
+        } else if (DEDUP_CONTRAST_WORDS[w]) {
+            return false;
+        }
+    }
+    for (w in mapB) {
+        if (!Object.prototype.hasOwnProperty.call(mapB, w)) continue;
+        if (!mapA[w] && DEDUP_CONTRAST_WORDS[w]) {
+            return false;
+        }
+    }
+
+    var dice = (2 * inter) / (wordsA.length + wordsB.length);
+    var containment = inter / minLen;
+    if (dice < 0.84 && containment < 0.92) return false;
+
+    var biA = {};
+    var biCountA = Math.max(0, wordsA.length - 1);
+    var biCountB = Math.max(0, wordsB.length - 1);
+    for (i = 0; i < biCountA; i++) {
+        biA[wordsA[i] + " " + wordsA[i + 1]] = true;
+    }
+    var biInter = 0;
+    for (i = 0; i < biCountB; i++) {
+        if (biA[wordsB[i] + " " + wordsB[i + 1]]) biInter++;
+    }
+    var biOverlap = biInter / Math.max(1, Math.min(biCountA, biCountB));
+    return (dice >= 0.84 && biOverlap >= 0.58) || (containment >= 0.92 && biOverlap >= 0.70);
+}
+
+function dedupPickBetter(segA, segB) {
+    var hanA = countChinese(segA);
+    var hanB = countChinese(segB);
+    if (hanA !== hanB) return hanA < hanB ? segA : segB;
+    var qOpenA = (String(segA || "").match(/\u201C/g) || []).length;
+    var qCloseA = (String(segA || "").match(/\u201D/g) || []).length;
+    var qOpenB = (String(segB || "").match(/\u201C/g) || []).length;
+    var qCloseB = (String(segB || "").match(/\u201D/g) || []).length;
+    var balA = (qOpenA === qCloseA) ? 1 : 0;
+    var balB = (qOpenB === qCloseB) ? 1 : 0;
+    if (balA !== balB) return balA > balB ? segA : segB;
+    if (String(segB || "").length > String(segA || "").length) return segB;
+    return segA;
+}
+
+function dedupIntraSentenceClauses(line) {
+    var s = String(line || "");
+    if (s.length < 36 || (s.indexOf(",") < 0 && s.indexOf(";") < 0)) return s;
+    var parts = s.split(/([,;]\s+)/);
+    if (parts.length < 3) return s;
+    var out = [parts[0]];
+    var prevNorm = dedupNormalizeKey(parts[0]);
+    for (var i = 1; i + 1 < parts.length; i += 2) {
+        var sep = parts[i];
+        var clause = parts[i + 1];
+        var curNorm = dedupNormalizeKey(clause);
+        var curWords = curNorm ? curNorm.split(" ") : [];
+        if (curNorm && curNorm.length >= 16 && curWords.length >= 4 && curNorm === prevNorm) {
+            continue;
+        }
+        out.push(sep + clause);
+        prevNorm = curNorm;
+    }
+    return out.join("");
+}
+
 function dedupConsecutiveRepetitions(text, original) {
     var src = String(text || "");
-    if (src.length < 40) return src;
+    if (src.length < 26) return src;
 
     var origHasDupLine = false;
+    var origHasDupSent = false;
     if (original) {
-        var oLines = String(original).replace(/\r\n?/g, "\n").split("\n");
+        var origStr = String(original).replace(/\r\n?/g, "\n");
+        var oLines = origStr.split("\n");
         var prevOrig = "";
         for (var oi = 0; oi < oLines.length; oi++) {
             var curOrig = oLines[oi].trim();
@@ -1411,12 +1645,23 @@ function dedupConsecutiveRepetitions(text, original) {
             }
             prevOrig = curOrig;
         }
+        var oSents = origStr.split(/[。！？\n]+/);
+        var prevOSent = "";
+        for (var osi = 0; osi < oSents.length; osi++) {
+            var curOSent = oSents[osi].trim();
+            if (!curOSent) continue;
+            if (curOSent.length >= 6 && curOSent === prevOSent) {
+                origHasDupSent = true;
+                break;
+            }
+            prevOSent = curOSent;
+        }
     }
+    var allowSentenceDedup = !origHasDupSent;
 
     var lines = src.split("\n");
     var outLines = [];
-    var prevNonEmptyNorm = "";
-    var sentenceRe = /[^.!?\u2026\n]+(?:[.!?\u2026]+[\u201D"'\)\]\u3011]*)(?:\s+|$)|[^.!?\u2026\n]+$/g;
+    var lastNonEmptyIdx = -1;
 
     for (var i = 0; i < lines.length; i++) {
         var line = lines[i];
@@ -1426,37 +1671,169 @@ function dedupConsecutiveRepetitions(text, original) {
             continue;
         }
 
-        if (trimmed.length >= 45) {
-            var segs = trimmed.match(sentenceRe);
-            if (segs && segs.length >= 2) {
+        if (allowSentenceDedup) {
+            var clauseClean = dedupIntraSentenceClauses(trimmed);
+            if (clauseClean !== trimmed) {
+                trimmed = clauseClean.trim();
+                line = trimmed;
+            }
+
+            var segs = dedupSplitSentences(trimmed);
+            if (segs.length >= 2) {
                 var keptSegs = [];
-                var prevSegNorm = "";
-                for (var s = 0; s < segs.length; s++) {
-                    var seg = segs[s];
-                    var segNorm = seg.trim().replace(/\s+/g, " ");
-                    var segWords = segNorm ? segNorm.split(/\s+/).length : 0;
-                    if (segNorm.length >= 22 && segWords >= 5 && segNorm === prevSegNorm) {
+                var s = 0;
+                while (s < segs.length) {
+                    if (s + 3 < segs.length) {
+                        var n0 = dedupNormalizeKey(segs[s]);
+                        var n1 = dedupNormalizeKey(segs[s + 1]);
+                        var n2 = dedupNormalizeKey(segs[s + 2]);
+                        var n3 = dedupNormalizeKey(segs[s + 3]);
+                        var pairWords = (n0 + " " + n1).trim().split(" ");
+                        if (n0 && n1 && n0 === n2 && n1 === n3 && (n0.length + n1.length) >= 18 && pairWords.length >= 4) {
+                            keptSegs.push(dedupPickBetter(segs[s], segs[s + 2]));
+                            keptSegs.push(dedupPickBetter(segs[s + 1], segs[s + 3]));
+                            s += 4;
+                            continue;
+                        }
+                    }
+                    if (keptSegs.length > 0 && dedupAreSimilarSentences(keptSegs[keptSegs.length - 1], segs[s], true)) {
+                        keptSegs[keptSegs.length - 1] = dedupPickBetter(keptSegs[keptSegs.length - 1], segs[s]);
+                        s++;
                         continue;
                     }
-                    keptSegs.push(seg.trim());
-                    prevSegNorm = segNorm;
+                    keptSegs.push(segs[s]);
+                    s++;
                 }
                 if (keptSegs.length < segs.length) {
-                    line = keptSegs.join(" ");
-                    trimmed = line.trim();
+                    trimmed = keptSegs.join(" ").trim();
+                    line = trimmed;
                 }
             }
         }
 
-        var lineNorm = trimmed.replace(/\s+/g, " ");
-        if (!origHasDupLine && lineNorm.length >= 18 && lineNorm === prevNonEmptyNorm) {
-            continue;
+        if (!origHasDupLine && lastNonEmptyIdx >= 0) {
+            var prevTrimmed = outLines[lastNonEmptyIdx].trim();
+            if (dedupAreSimilarSentences(prevTrimmed, trimmed, true)) {
+                outLines[lastNonEmptyIdx] = dedupPickBetter(prevTrimmed, trimmed);
+                continue;
+            }
+            if (allowSentenceDedup) {
+                var prevSegs = dedupSplitSentences(prevTrimmed);
+                var curSegs = dedupSplitSentences(trimmed);
+                if (prevSegs.length > 0 && curSegs.length > 0) {
+                    var prevLast = prevSegs[prevSegs.length - 1];
+                    var curFirst = curSegs[0];
+                    if (dedupAreSimilarSentences(prevLast, curFirst, true)) {
+                        var bestCross = dedupPickBetter(prevLast, curFirst);
+                        if (curSegs.length === 1) {
+                            prevSegs[prevSegs.length - 1] = bestCross;
+                            outLines[lastNonEmptyIdx] = prevSegs.join(" ");
+                            continue;
+                        } else if (prevSegs.length === 1) {
+                            curSegs[0] = bestCross;
+                            outLines[lastNonEmptyIdx] = "";
+                            trimmed = curSegs.join(" ").trim();
+                            line = trimmed;
+                        } else {
+                            prevSegs[prevSegs.length - 1] = bestCross;
+                            outLines[lastNonEmptyIdx] = prevSegs.join(" ");
+                            curSegs.shift();
+                            trimmed = curSegs.join(" ").trim();
+                            line = trimmed;
+                        }
+                    }
+                }
+            }
         }
-        prevNonEmptyNorm = lineNorm;
+
+        lastNonEmptyIdx = outLines.length;
         outLines.push(line);
     }
 
     return outLines.join("\n").replace(/\n{3,}/g, "\n\n");
+}
+
+function stripLeadingContextEcho(text, contextBridge, qtDraft) {
+    var src = String(text || "");
+    var bridge = String(contextBridge || "").trim();
+    if (!src || !bridge) return src;
+
+    var bridgeParts = [];
+    var bLines = bridge.replace(/\r\n?/g, "\n").split("\n");
+    for (var bi = 0; bi < bLines.length; bi++) {
+        var bl = bLines[bi].trim();
+        if (!bl) continue;
+        bridgeParts.push(bl);
+        var bSegs = dedupSplitSentences(bl);
+        for (var bsi = 0; bsi < bSegs.length; bsi++) {
+            bridgeParts.push(bSegs[bsi]);
+        }
+    }
+    if (bridgeParts.length === 0) return src;
+
+    var qtLeadSegs = [];
+    if (qtDraft) {
+        var qLines = String(qtDraft).replace(/\r\n?/g, "\n").split("\n");
+        for (var qi = 0; qi < qLines.length && qtLeadSegs.length < 3; qi++) {
+            var ql = qLines[qi].trim();
+            if (!ql) continue;
+            qtLeadSegs.push(ql);
+            var qSegs = dedupSplitSentences(ql);
+            if (qSegs.length > 0) qtLeadSegs.push(qSegs[0]);
+        }
+    }
+
+    var lines = src.split("\n");
+    var stripped = 0;
+    var idx = 0;
+    while (idx < lines.length && stripped < 2) {
+        var cur = lines[idx].trim();
+        if (!cur) {
+            idx++;
+            continue;
+        }
+        if (/^Chương\s+\d+/i.test(cur)) {
+            idx++;
+            continue;
+        }
+        var curNorm = dedupNormalizeKey(cur);
+        var curWords = curNorm ? curNorm.split(" ") : [];
+        if (curNorm.length < 22 || curWords.length < 5) break;
+
+        var matchedBridge = false;
+        for (var pi = 0; pi < bridgeParts.length; pi++) {
+            if (dedupAreSimilarSentences(cur, bridgeParts[pi], true)) {
+                matchedBridge = true;
+                break;
+            }
+        }
+        if (!matchedBridge) break;
+
+        var inQt = false;
+        for (var qti = 0; qti < qtLeadSegs.length; qti++) {
+            if (dedupAreSimilarSentences(cur, qtLeadSegs[qti], true)) {
+                inQt = true;
+                break;
+            }
+        }
+        if (inQt) break;
+
+        var hasRemaining = false;
+        for (var ri = idx + 1; ri < lines.length; ri++) {
+            if (lines[ri].trim()) {
+                hasRemaining = true;
+                break;
+            }
+        }
+        if (!hasRemaining) break;
+
+        lines[idx] = "";
+        stripped++;
+        idx++;
+    }
+
+    if (stripped === 0) return src;
+    return lines.join("\n").replace(/^\n+/, "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
 function escapeRegExpLiteral(str) {
@@ -2118,13 +2495,16 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
         }
     } else if (isQtTemplate) {
         template = "CHẾ ĐỘ BIÊN TẬP BẢN DỊCH THÔ QUICKTRANSLATOR (QT-POLISH):\n" +
-            (qtPolishOpts.rawMode === "inline"
-                ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase; riêng câu nào còn sót chữ Hán có kèm <raw_chinese>câu gốc</raw_chinese> ngay cuối dòng để đối chiếu dịch nốt (KHÔNG lặp lại thẻ này ở đầu ra). "
-                : (qtPolishOpts.includeRaw
-                    ? "Đầu vào gồm <raw_chinese> (nguyên văn để đối chiếu câu tối nghĩa) và <qt_draft> (bản convert QuickTranslator/VietPhrase). "
-                    : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. ")) +
+            (qtPolishOpts.rawMode === "mixed"
+                ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase (một vài dòng sót nhiều chữ Hán đã được thay trực tiếp bằng nguyên văn tiếng Trung). "
+                : (qtPolishOpts.rawMode === "inline"
+                    ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase; riêng câu nào còn sót chữ Hán có kèm <raw_chinese>câu gốc</raw_chinese> ngay cuối dòng để đối chiếu dịch nốt (KHÔNG lặp lại thẻ này ở đầu ra). "
+                    : (qtPolishOpts.includeRaw
+                        ? "Đầu vào gồm <raw_chinese> (nguyên văn để đối chiếu câu tối nghĩa) và <qt_draft> (bản convert QuickTranslator/VietPhrase). "
+                        : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. "))) +
             "Nhiệm vụ: viết lại toàn bộ thành văn xuôi tiếng Việt mượt mà, đọc lâu và nghe TTS êm tai.\n" +
             "- Đảo lại trật tự ngữ pháp convert tiếng Trung sang tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết.\n" +
+            "- Mỗi câu/đoạn trong đầu vào chỉ biên tập đúng MỘT LẦN theo đúng trình tự; TUYỆT ĐỐI KHÔNG lặp lại cùng một câu hoặc diễn đạt lại cùng một ý hai lần liên tiếp.\n" +
             "- Giữ nhất quán tên nhân vật, địa danh, thuật ngữ từ bản QT (tên phương Tây dùng dạng phổ thông), dịch nốt chữ Hán còn sót, giữ nguyên bố cục đoạn, ngoặc thoại “...” và khung hệ thống 【...】/[...].\n" +
             "- Giữ chính xác các danh hiệu, chức nghiệp, kỹ năng, đạo cụ và tên riêng đã dịch chuẩn trong bản QT và <glossary>; CẤM tự đoán chữ đồng âm hay đổi sang từ khác (vd: cấm tự đổi \"Thần thâu\" thành \"Thần Túy\").\n" +
             "- Biên tập ĐẦY ĐỦ 100% từ dòng đầu tiên đến tận câu cuối cùng của đầu vào (kể cả đoạn kết chương, thông báo hệ thống cuối chương hay lời tác giả); TUYỆT ĐỐI KHÔNG dừng sớm hay cắt bớt đoạn cuối.\n\n" +
@@ -2167,6 +2547,9 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
                 template += "Không để sót câu hoặc cụm từ nào bằng ngôn ngữ gốc. ";
             }
             template += "Không chèn nguyên văn hoặc chú thích trong ngoặc.";
+            if (source === "chapterContent") {
+                template += " Mỗi câu chỉ dịch đúng một lần, không lặp lại câu hay diễn đạt lại cùng một ý hai lần.";
+            }
         }
     }
     return String(template).replace(/\n{3,}/g, "\n\n").trim();
@@ -2460,14 +2843,16 @@ function buildCompactPronounLock() {
 
 function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock, rawMode) {
     var polishHeader = "CHẾ ĐỘ BIÊN TẬP BẢN DỊCH THÔ QUICKTRANSLATOR (QT-POLISH — GHI ĐÈ YÊU CẦU DỊCH TỪ ĐẦU):\n" +
-        (rawMode === "inline"
-            ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase; riêng câu nào còn sót chữ Hán có kèm <raw_chinese>câu gốc</raw_chinese> ngay cuối dòng để đối chiếu dịch nốt (KHÔNG lặp lại thẻ này ở đầu ra). "
-            : (includeRaw
-                ? "Đầu vào gồm <raw_chinese> (nguyên văn tiếng Trung để đối chiếu câu tối nghĩa) và <qt_draft> (bản dịch thô từ QuickTranslator/VietPhrase). "
-                : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. ")) +
+        (rawMode === "mixed"
+            ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase (một vài dòng sót nhiều chữ Hán đã được thay trực tiếp bằng nguyên văn tiếng Trung). "
+            : (rawMode === "inline"
+                ? "Đầu vào là bản dịch thô tiếng Việt từ QuickTranslator/VietPhrase; riêng câu nào còn sót chữ Hán có kèm <raw_chinese>câu gốc</raw_chinese> ngay cuối dòng để đối chiếu dịch nốt (KHÔNG lặp lại thẻ này ở đầu ra). "
+                : (includeRaw
+                    ? "Đầu vào gồm <raw_chinese> (nguyên văn tiếng Trung để đối chiếu câu tối nghĩa) và <qt_draft> (bản dịch thô từ QuickTranslator/VietPhrase). "
+                    : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. "))) +
         "Nhiệm vụ: viết lại toàn bộ thành văn xuôi tiếng Việt mượt mà, tự nhiên, đọc lâu và nghe TTS êm tai:\n" +
         "1) Giữ nhất quán tên nhân vật, địa danh, cảnh giới, thuật ngữ và danh xưng từ bản QT (nhưng tên/từ mượn phương Tây dùng dạng phổ thông như Holmes, sâm-panh, Tarot thay vì Hán Việt cứng); CẤM tự đoán chữ đồng âm hay đổi sang từ khác (vd: cấm tự đổi \"Thần thâu\" thành \"Thần Túy\").\n" +
-        "2) BẮT BUỘC đảo lại trật tự ngữ pháp convert tiếng Trung cho đúng tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết. Biên tập ĐẦY ĐỦ 100% đến tận câu cuối cùng của đầu vào, TUYỆT ĐỐI KHÔNG dừng sớm.\n" +
+        "2) BẮT BUỘC đảo lại trật tự ngữ pháp convert tiếng Trung cho đúng tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết. Mỗi câu chỉ biên tập đúng MỘT LẦN, TUYỆT ĐỐI KHÔNG lặp lại cùng một câu hai lần liên tiếp và KHÔNG dừng sớm.\n" +
         "3) Dịch nốt mọi chữ Hán còn sót (nếu có) và giữ nguyên bố cục đoạn, ngoặc thoại “...”, khung hệ thống 【...】/[...]" +
         (hasPronounLock ? "; tuân thủ tuyệt đối <hard_pronoun_lock> ở cuối.\n" : ".\n") +
         "4) Chỉ trả về bản biên tập tiếng Việt hoàn chỉnh, không lặp lại thẻ <raw_chinese>/<qt_draft> và không giải thích.";

@@ -1151,24 +1151,30 @@ test("40. v49: cursorByModel offsets 3.1-flash-lite by +30 keys & isAux locks ca
     return "cursorByModel +30 offset & isAux lite lock OK";
 });
 
-test("41. v49: Inline <raw_chinese> in QT-Polish, default system_prompt detection, and compact QT glossary", () => {
+test("41. v49/v56: Mixed QT-Polish replacement (no duplicate bilingual lines) & compact QT glossary", () => {
     const ctx = loadSandbox({ qt_polish_mode: "true", qt_polish_include_raw: "false" }, {});
     ctx.load("translate.js");
-    const built = ctx.buildSelectiveQtPolishInput("第一行。\n第二行有生僻词。\n第三行。", "Dòng 1.\nDòng 2 có 生僻词.\nDòng 3.");
-    assert.strictEqual(built.mode, "inline");
-    assert.ok(built.text.includes("Dòng 2 có 生僻词. <raw_chinese>第二行有生僻词。</raw_chinese>"));
-    assert.ok(!built.text.includes("<raw_chinese>第一行。</raw_chinese>"));
+    const built = ctx.buildSelectiveQtPolishInput(
+        "第一行。\n第二行有六个生僻字词在这里。\n第三行。",
+        "Dòng 1.\nDòng 2 có 六个生僻字词 ở đây.\nDòng 3."
+    );
+    assert.strictEqual(built.mode, "mixed");
+    assert.ok(built.text.includes("Dòng 1."));
+    assert.ok(built.text.includes("第二行有六个生僻字词在这里。"));
+    assert.ok(!built.text.includes("<raw_chinese>"), "Must not emit bilingual <raw_chinese> on same line");
 
     const memPrompt = ctx.buildQtPolishMemoryPrompt({
         entries: [
             { rawSource: "林御", displaySource: "林御", target: "Lâm Ngự", kind: "character", note: "" },
             { rawSource: "神眼", displaySource: "神眼", target: "Thần Nhãn", kind: "term", note: "" }
-        ]
-    }, "Lâm Ngự mở mắt.");
+        ],
+        bookLocked: { "陈墨": "Trần Mặc" }
+    }, "Lâm Ngự mở mắt.\n陈墨走进房间。");
     assert.ok(!memPrompt.includes("- 林御 => Lâm Ngự"), "Already-present Name should be compacted into lock line");
     assert.ok(memPrompt.includes("GIỮ NGUYÊN TÊN & THUẬT NGỮ CHUẨN") && memPrompt.includes("Lâm Ngự"), "Already-present Name must stay locked in compact line");
     assert.ok(memPrompt.includes("Thần Nhãn"), "Missing term should be kept");
-    return "Inline raw_chinese + compact QT glossary OK";
+    assert.ok(memPrompt.includes("- 陈墨 => Trần Mặc [name]"), "Chinese line in mixed mode must receive bookLocked glossary");
+    return "Mixed QT-Polish + compact QT glossary OK";
 });
 
 test("42. v49: llmSaveStoryState preserves <- -> arrows & Drift Guard filters poisoned pronouns", () => {
@@ -1824,6 +1830,71 @@ test("56. v55: Anti-repetition dedups consecutive sentences/lines & repairs dupl
     const safeAmbiguous = ctx.repairDuplicatedSyllableNames("Lâm Lâm cười nói.", "林御和林风来了。", "", { "林御": "Lâm Ngự", "林风": "Lâm Phong" });
     assert.strictEqual(safeAmbiguous, "Lâm Lâm cười nói.");
     return "Sentence/line dedup + safe duplicated-syllable name repair OK";
+});
+
+test("57. v56: Multi-layer anti-repetition (short, near-dup, ABAB, cross-line, intra-clause, context echo) + safety guards", () => {
+    const ctx = loadSandbox({}, {});
+    ctx.load("translate.js");
+
+    // 1. Short sentence dedup
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions("Hắn khẽ gật đầu. Hắn khẽ gật đầu.", ""),
+        "Hắn khẽ gật đầu."
+    );
+    // 2. Near-duplicate sentence dedup
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions(
+            "Hắn chậm rãi bước về phía cánh cửa sắt ở cuối hành lang. Hắn bước chậm rãi về phía cánh cửa sắt cuối hành lang.",
+            ""
+        ),
+        "Hắn chậm rãi bước về phía cánh cửa sắt ở cuối hành lang."
+    );
+    // 3. ABAB pair dedup (dialogue + narration)
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions(
+            "“Ngươi đừng qua đây!” Hắn lùi lại một bước. “Ngươi đừng qua đây!” Hắn lùi lại một bước.",
+            ""
+        ),
+        "“Ngươi đừng qua đây!” Hắn lùi lại một bước."
+    );
+    // 4. Ellipsis sentence dedup & cross-line dedup
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions("Cánh cửa từ từ mở ra... Cánh cửa từ từ mở ra...", ""),
+        "Cánh cửa từ từ mở ra..."
+    );
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions("Đoạn một kết thúc ở đây.\nHắn quay đầu nhìn lại phía sau.\nHắn quay đầu nhìn lại phía sau.\nĐoạn hai tiếp tục.", ""),
+        "Đoạn một kết thúc ở đây.\nHắn quay đầu nhìn lại phía sau.\nĐoạn hai tiếp tục."
+    );
+    // 5. Intra-sentence repeated clause
+    assert.strictEqual(
+        ctx.dedupConsecutiveRepetitions("Trong lòng hắn chấn động mạnh mẽ, trong lòng hắn chấn động mạnh mẽ, lập tức lùi về sau.", ""),
+        "Trong lòng hắn chấn động mạnh mẽ, lập tức lùi về sau."
+    );
+
+    // 6. Safety guards: keep short exclamations, contrast pairs, different numbers, different names, and intentional source repeats
+    assert.strictEqual(ctx.dedupConsecutiveRepetitions("“Không! Không!”\n“Chạy đi! Chạy đi!”", ""), "“Không! Không!”\n“Chạy đi! Chạy đi!”");
+    const contrast = "Bên trái là bức tường đá lạnh lẽo. Bên phải là bức tường đá lạnh lẽo.";
+    assert.strictEqual(ctx.dedupConsecutiveRepetitions(contrast, ""), contrast);
+    const diffNums = "Hắn lấy ra 100 viên linh thạch từ trong túi trữ vật. Hắn lấy ra 200 viên linh thạch từ trong túi trữ vật.";
+    assert.strictEqual(ctx.dedupConsecutiveRepetitions(diffNums, ""), diffNums);
+    const diffNames = "Lâm Ngự bước nhanh về phía cánh cửa sắt. Lê Niệm bước nhanh về phía cánh cửa sắt.";
+    assert.strictEqual(ctx.dedupConsecutiveRepetitions(diffNames, ""), diffNames);
+    const origRepeat = "Hắn khẽ gật đầu, không nói gì. Hắn khẽ gật đầu, không nói gì.";
+    assert.strictEqual(ctx.dedupConsecutiveRepetitions(origRepeat, "他微微点头，没有说话。他微微点头，没有说话。"), origRepeat);
+
+    // 7. stripLeadingContextEcho removes echoed <previous_tail> unless qtDraft actually starts with it
+    const bridge = "Cánh cửa sắt nặng nề đóng sầm lại sau lưng hắn.";
+    assert.strictEqual(
+        ctx.stripLeadingContextEcho("Cánh cửa sắt nặng nề đóng sầm lại sau lưng hắn.\nLâm Ngự bật đèn pin lên.", bridge, "Lâm Ngự bật đèn pin lên."),
+        "Lâm Ngự bật đèn pin lên."
+    );
+    assert.strictEqual(
+        ctx.stripLeadingContextEcho("Cánh cửa sắt nặng nề đóng sầm lại sau lưng hắn.\nLâm Ngự bật đèn pin lên.", bridge, "Cánh cửa sắt nặng nề đóng sầm lại sau lưng hắn."),
+        "Cánh cửa sắt nặng nề đóng sầm lại sau lưng hắn.\nLâm Ngự bật đèn pin lên."
+    );
+
+    return "v56 multi-layer dedup + safety guards + context echo strip OK";
 });
 
 let passed = 0;
