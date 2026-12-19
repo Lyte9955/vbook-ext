@@ -46,6 +46,7 @@ function execute(text, from, to, source, model, style) {
     to = String(to || "");
     source = String(source || "");
     model = llmNormalizeModel(model);
+    var isLiteMainModel = String(model || "").indexOf("flash-lite") >= 0;
     style = String(style || "natural");
 
     if (!text) {
@@ -141,7 +142,7 @@ function execute(text, from, to, source, model, style) {
         useDedicatedQtTemplate ? { enabled: true, includeRaw: qtIncludeRaw, rawMode: qtRawMode } : null
     );
     if (!isStandaloneBookPrompt && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
-        systemInstruction += "\n\n" + buildProsePolishExamples();
+        systemInstruction += "\n\n" + buildProsePolishExamples(isLiteMainModel);
     }
     var contextSuffix = "";
     var contextBridge = "";
@@ -152,7 +153,17 @@ function execute(text, from, to, source, model, style) {
             contextSuffix += "\n\n<story_state>\nTRẠNG THÁI MẠCH TRUYỆN & XƯNG HÔ HIỆN TẠI (chỉ dùng để bám ngữ cảnh, KHÔNG dịch lại; nếu tên riêng/thuật ngữ khác <glossary> bên dưới thì bắt buộc dùng theo <glossary>):\n" + storyState + "\n</story_state>";
         }
         if (contextBridge) {
-            contextSuffix += "\n\n<previous_tail>\nĐOẠN CUỐI CHƯƠNG TRƯỚC (chỉ dùng để nối mạch văn & giọng điệu, KHÔNG lặp lại):\n" + contextBridge + "\n</previous_tail>";
+            var bridgeForPrompt = contextBridge;
+            if (isLiteMainModel && bridgeForPrompt.length > 280) {
+                var sliceStart = bridgeForPrompt.length - 280;
+                var sp = bridgeForPrompt.indexOf(" ", sliceStart);
+                var nl = bridgeForPrompt.indexOf("\n", sliceStart);
+                var cutAt = (nl >= sliceStart && nl < sliceStart + 40) ? nl + 1 : ((sp >= sliceStart && sp < sliceStart + 40) ? sp + 1 : sliceStart);
+                bridgeForPrompt = bridgeForPrompt.substring(cutAt).trim();
+            }
+            if (bridgeForPrompt) {
+                contextSuffix += "\n\n<previous_tail>\nĐOẠN CUỐI CHƯƠNG TRƯỚC (chỉ dùng để nối mạch văn & giọng điệu, KHÔNG lặp lại):\n" + bridgeForPrompt + "\n</previous_tail>";
+            }
         }
         if (contextSuffix) systemInstruction += contextSuffix;
         if (effectiveMemoryPrompt) {
@@ -162,7 +173,7 @@ function execute(text, from, to, source, model, style) {
     var hardPronounTail = "";
     if (!isStandaloneBookPrompt && isChineseSource(text, from) && to === "vi") {
         if (source === "chapterContent") {
-            hardPronounTail = "\n\n" + buildHardPronounLock();
+            hardPronounTail = "\n\n" + buildHardPronounLock(isLiteMainModel);
         } else if (source === "detail") {
             hardPronounTail = "\n\n" + buildCompactPronounLock();
         }
@@ -238,7 +249,7 @@ function execute(text, from, to, source, model, style) {
     var beforePostFixes = finalText;
     if (hardPronounTail && source === "chapterContent" && to === "vi" && isChineseSource(text, from)) {
         var leakCount = countForbiddenVietnamesePronouns(finalText);
-        if (leakCount >= 3) {
+        if (leakCount >= 1) {
             var elapsedBeforePronoun = new Date().getTime() - chapterStartMs;
             if (elapsedBeforePronoun <= CHAPTER_HARD_BUDGET_MS - 18000) {
                 var pTimeout = Math.max(15000, Math.min(45000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePronoun));
@@ -251,7 +262,7 @@ function execute(text, from, to, source, model, style) {
                         pLeakChars += pLines[pli].length;
                     }
                 }
-                if (pLines.length >= 3 && pLeakLines > 0 && pLeakLines <= 30 && pLeakChars <= finalText.length * 0.7) {
+                if (pLeakLines > 0 && pLeakLines <= 15 && ((pLines.length >= 3 && pLeakChars <= finalText.length * 0.75) || (leakCount < 3 && pLines.length >= 1))) {
                     var linePatch = repairLeakedPronounLines(
                         model,
                         apiKeys,
@@ -272,7 +283,7 @@ function execute(text, from, to, source, model, style) {
                             }
                         }
                     }
-                } else {
+                } else if (leakCount >= 3) {
                     var pRetryInst = systemInstruction +
                         "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
                         "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
@@ -952,6 +963,7 @@ function loadTranslationMemory(text, from, to, source) {
         }
 
         var healDbRecords = [];
+        var memCandidates = [];
         for (var i = 0; rows && i < rows.length; i++) {
             var rowKey = String(rows[i].key || "").trim();
             if (!rowKey) continue;
@@ -1016,9 +1028,18 @@ function loadTranslationMemory(text, from, to, source) {
                 }
             }
 
-            if (context.lines.length < MAX_MEMORY_MATCHES && context.promptChars < MAX_MEMORY_PROMPT_CHARS) {
-                addStoredMemoryLine(context, rowKey, rawVal, text);
-            }
+            var candHits = countTermOccurrences(text, rowKey, 30);
+            var candRank = (rawVal.indexOf('"character"') >= 0 || rawVal.indexOf('"place"') >= 0 || rawVal.indexOf('"organization"') >= 0 || rawVal.indexOf('"name"') >= 0) ? 2 : 1;
+            memCandidates.push({ key: rowKey, val: rawVal, hits: candHits, rank: candRank, idx: i });
+        }
+        memCandidates.sort(function (a, b) {
+            if (b.hits !== a.hits) return b.hits - a.hits;
+            if (b.rank !== a.rank) return b.rank - a.rank;
+            return a.idx - b.idx;
+        });
+        for (var mci = 0; mci < memCandidates.length; mci++) {
+            if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) break;
+            addStoredMemoryLine(context, memCandidates[mci].key, memCandidates[mci].val, text);
         }
         if (healDbRecords.length > 0) {
             try { localDatabase.upsertAll(context.bookId, TRANSLATION_MEMORY_TABLE, healDbRecords); } catch (eHeal) {}
@@ -1030,13 +1051,15 @@ function loadTranslationMemory(text, from, to, source) {
         var qtTargetsSeen = {};
         var rawFallbackLines = [];
         var rawFallbackChars = 0;
+        var qtCandidates = [];
         var qtDicts = [
-            { dict: qtNames, kind: "name" },
-            { dict: qtVp, kind: "term" }
+            { dict: qtNames, kind: "name", rank: 2 },
+            { dict: qtVp, kind: "term", rank: 1 }
         ];
         for (var di = 0; di < qtDicts.length; di++) {
             var dObj = qtDicts[di].dict;
             var dKind = qtDicts[di].kind;
+            var dRank = qtDicts[di].rank;
             for (var qKey in dObj) {
                 if (!Object.prototype.hasOwnProperty.call(dObj, qKey)) continue;
                 var qSrc = String(qKey || "").trim();
@@ -1044,26 +1067,36 @@ function loadTranslationMemory(text, from, to, source) {
                 if (!qSrc || !qTgt) continue;
                 if (!context.bookLocked[qSrc]) context.bookLocked[qSrc] = qTgt;
                 context.existing[qSrc] = true;
-                if (text.indexOf(qSrc) < 0) continue;
-                if (!containsChinese(qTgt)) {
-                    if (context.qtBookTargets.length < 60 && !qtTargetsSeen[qTgt]) {
-                        qtTargetsSeen[qTgt] = true;
-                        context.qtBookTargets.push(qTgt);
-                    }
-                    if (!context.included[qSrc]) {
-                        context.compactPairs.push(oneLine(qSrc) + "=" + oneLine(qTgt));
-                        if (qtPolishOn && rawFallbackLines.length < MAX_MEMORY_MATCHES && rawFallbackChars < MAX_MEMORY_PROMPT_CHARS) {
-                            var fbLine = "- " + oneLine(qSrc) + " => " + oneLine(qTgt) + " [" + dKind + "]";
-                            if (fbLine.length <= MAX_MEMORY_LINE_CHARS) {
-                                rawFallbackLines.push(fbLine);
-                                rawFallbackChars += fbLine.length + 1;
-                            }
+                var qHits = countTermOccurrences(text, qSrc, 30);
+                if (qHits <= 0) continue;
+                qtCandidates.push({ src: qSrc, tgt: qTgt, kind: dKind, rank: dRank, hits: qHits, idx: qtCandidates.length });
+            }
+        }
+        qtCandidates.sort(function (a, b) {
+            if (b.hits !== a.hits) return b.hits - a.hits;
+            if (b.rank !== a.rank) return b.rank - a.rank;
+            return a.idx - b.idx;
+        });
+        for (var qci = 0; qci < qtCandidates.length; qci++) {
+            var qc = qtCandidates[qci];
+            if (!containsChinese(qc.tgt)) {
+                if (context.qtBookTargets.length < 60 && !qtTargetsSeen[qc.tgt]) {
+                    qtTargetsSeen[qc.tgt] = true;
+                    context.qtBookTargets.push(qc.tgt);
+                }
+                if (!context.included[qc.src]) {
+                    context.compactPairs.push(oneLine(qc.src) + "=" + oneLine(qc.tgt));
+                    if (qtPolishOn && rawFallbackLines.length < MAX_MEMORY_MATCHES && rawFallbackChars < MAX_MEMORY_PROMPT_CHARS) {
+                        var fbLine = "- " + oneLine(qc.src) + " => " + oneLine(qc.tgt) + " [" + qc.kind + "]";
+                        if (fbLine.length <= MAX_MEMORY_LINE_CHARS) {
+                            rawFallbackLines.push(fbLine);
+                            rawFallbackChars += fbLine.length + 1;
                         }
                     }
                 }
-                if (!qtPolishOn) {
-                    addMemoryLine(context, qSrc, qTgt, dKind, "", qSrc);
-                }
+            }
+            if (!qtPolishOn) {
+                addMemoryLine(context, qc.src, qc.tgt, qc.kind, "", qc.src);
             }
         }
         if (qtPolishOn && rawFallbackLines.length > 0) {
@@ -1349,6 +1382,7 @@ function sanitizeTranslationOutput(text, original, to) {
         out = out
             .replace(/\u2026{2,}|\u2026/g, "...")
             .replace(/\.{4,}/g, "...")
+            .replace(/(^|[^.])\.\.(?!\.)/g, "$1...")
             .replace(/\u2014{2,}|\u2500{2,}/g, " \u2014 ")
             .replace(/\uFF0C/g, ",")
             .replace(/\u3002/g, ".")
@@ -2794,7 +2828,31 @@ function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOu
     return { text: outLines.join("\n"), fixedCount: fixedCount };
 }
 
-function buildProsePolishExamples() {
+function countTermOccurrences(haystack, needle, maxCount) {
+    var hay = String(haystack || "");
+    var ndl = String(needle || "");
+    if (!hay || !ndl) return 0;
+    var cap = maxCount || 30;
+    var count = 0;
+    var pos = 0;
+    while (count < cap) {
+        var idx = hay.indexOf(ndl, pos);
+        if (idx < 0) break;
+        count++;
+        pos = idx + ndl.length;
+    }
+    return count;
+}
+
+function buildProsePolishExamples(compact) {
+    if (compact) {
+        return "<prose_examples>\n" +
+            "MẪU BIÊN TẬP VĂN PHONG (học nhịp câu & thoát convert, KHÔNG chép lại):\n" +
+            "- Convert: \"Hắn tiến hành quan sát một phen, không khỏi lộ ra một tia kinh ngạc biểu tình.\" -> Chuẩn: \"Hắn quan sát một lượt, thoáng lộ vẻ kinh ngạc.\"\n" +
+            "- Convert: \"Tuy rằng trong lòng có chút bất an, nhưng mà vẫn là quyết định đi tới nhìn xem.\" -> Chuẩn: \"Tuy trong lòng hơi bất an, nhưng ta vẫn quyết định tới xem thử.\"\n" +
+            "- Convert: \"“Ngươi cái này gia hỏa, thật là làm cho người ta không nói nên lời.”\" -> Chuẩn: \"“Cái tên này, thật khiến người ta cạn lời.”\"\n" +
+            "</prose_examples>";
+    }
     return "<prose_examples>\n" +
         "MẪU BIÊN TẬP VĂN PHONG (học nhịp câu & cách thoát convert, KHÔNG chép lại):\n" +
         "- Convert: \"Hắn tiến hành quan sát một phen, không khỏi lộ ra một tia kinh ngạc biểu tình.\"\n" +
@@ -2808,8 +2866,8 @@ function buildProsePolishExamples() {
         "</prose_examples>";
 }
 
-function buildHardPronounLock() {
-    return "<hard_pronoun_lock>\n" +
+function buildHardPronounLock(compact) {
+    var base = "<hard_pronoun_lock>\n" +
         "LUẬT TỐI THƯỢNG VỀ ĐẠI TỪ, DANH XƯNG & TỪ VỰNG (GHI ĐÈ MỌI CHỈ DẪN PHÍA TRÊN, KỂ CẢ STYLE, GLOSSARY VÀ STORY_STATE):\n" +
         "1. BẢNG ÁNH XẠ CỨNG 1-1 (ÁP DỤNG MỌI NGỮ CẢNH: đối thoại, tỏ tình, độc thoại nội tâm, suy nghĩ, gia đình, học đường, khung chat, thông báo hệ thống, lời tác giả):\n" +
         "   - 我 -> ta | 你 -> ngươi | 您 -> ngài\n" +
@@ -2826,10 +2884,12 @@ function buildHardPronounLock() {
         "4. VÍ DỤ BẮT BUỘC (KHÔNG ĐƯỢC LỆCH):\n" +
         "   - Tỏ tình: “林御学长……我喜欢你！” -> “Lâm Ngự học trưởng... ta thích ngươi!” (SAI: “em thích anh!”)\n" +
         "   - Nội tâm: 我心里一惊，他不会发现我了吧？ -> Trong lòng ta giật thót, hắn sẽ không phát hiện ra ta chứ?\n" +
-        "   - Gia đình + số nhiều: “妈，我们明天回去，你也早点休息。” -> “Mẹ, ngày mai chúng ta về, ngươi cũng nghỉ sớm đi.”\n" +
-        "   - Hệ thống: 【提示：恭喜你获得道具】 -> 【Thông báo: Chúc mừng ngươi nhận được đạo cụ】 (SAI: “Chúc mừng bạn”)\n" +
-        "   - Lời tác giả: 作者的话：我今天晚点更新，谢谢你们。 -> Lời tác giả: Hôm nay ta cập nhật muộn một chút, cảm ơn các ngươi.\n" +
-        "</hard_pronoun_lock>";
+        "   - Hệ thống: 【提示：恭喜你获得道具】 -> 【Thông báo: Chúc mừng ngươi nhận được đạo cụ】 (SAI: “Chúc mừng bạn”)\n";
+    if (!compact) {
+        base += "   - Gia đình + số nhiều: “妈，我们明天回去，你也早点休息。” -> “Mẹ, ngày mai chúng ta về, ngươi cũng nghỉ sớm đi.”\n" +
+            "   - Lời tác giả: 作者的话：我今天晚点更新，谢谢你们。 -> Lời tác giả: Hôm nay ta cập nhật muộn một chút, cảm ơn các ngươi.\n";
+    }
+    return base + "</hard_pronoun_lock>";
 }
 
 function buildCompactPronounLock() {

@@ -32,6 +32,7 @@ var LLM_COOLDOWN_AUTH_MS = 86400000;
 var LLM_COOLDOWN_SERVER_MS = 15000;
 var LLM_COOLDOWN_MODEL_DEAD_MS = 3600000;
 var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 240000;
+var LLM_COOLDOWN_LITE_OVERLOAD_MS = 90000;
 var LLM_COOLDOWN_MODEL_503_MS = 180000;
 var LLM_MAX_NETWORK_RETRIES = 2;
 var LLM_MAX_TOTAL_NETWORK_RETRIES = 4;
@@ -1059,7 +1060,7 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
 
     try {
         var res;
-        var reqTimeout = syncTimeoutMs || 25000;
+        var reqTimeout = includeMemory ? (syncTimeoutMs || 25000) : Math.min(syncTimeoutMs || 12000, 12000);
         if (useDs) {
             res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, deadlineMs: deadlineMs }, reqTimeout);
             if ((res.error || !res.text) && gemKeys.length > 0) {
@@ -1886,7 +1887,16 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
 
             var hasFallbackModel = mIdx < candidateModels.length - 1;
             var isLiteModel = apiModel.indexOf("flash-lite") >= 0;
-            var capLimit = isLiteModel ? 24000 : 42000;
+            var isLiteThinking = Boolean(
+                isLiteModel &&
+                payloadObj && payloadObj.generationConfig && payloadObj.generationConfig.thinkingConfig && (
+                    (payloadObj.generationConfig.thinkingConfig.thinkingLevel &&
+                        String(payloadObj.generationConfig.thinkingConfig.thinkingLevel).toUpperCase() !== "MINIMAL") ||
+                    (payloadObj.generationConfig.thinkingConfig.thinkingBudget !== undefined &&
+                        Number(payloadObj.generationConfig.thinkingConfig.thinkingBudget) > 0)
+                )
+            );
+            var capLimit = isLiteModel ? (isLiteThinking ? 34000 : 24000) : 42000;
             var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var gemFetchOpts = {
                 method: "POST",
@@ -1924,7 +1934,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     curOvCatch.streak = Number(curOvCatch.streak || 0) + 1;
                     curOvCatch.streakAt = catchTime;
                     if (curOvCatch.streak >= 2 || (!isLiteModel && (catchTime - reqTime) >= 25000)) {
-                        curOvCatch.until = catchTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
+                        curOvCatch.until = catchTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_OVERLOAD_MS);
                     }
                     state.modelOverload[apiModel] = curOvCatch;
                     llmSaveState(state);
@@ -2059,7 +2069,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         curOv.streak = Number(curOv.streak || 0) + 1;
                         curOv.streakAt = respTime;
                         if (curOv.streak >= 2 || (!isLiteModel && (respTime - reqTime) >= 25000)) {
-                            curOv.until = respTime + LLM_COOLDOWN_MODEL_OVERLOAD_MS;
+                            curOv.until = respTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_OVERLOAD_MS);
                         }
                         state.modelOverload[apiModel] = curOv;
                         llmSaveState(state);
@@ -2086,7 +2096,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     }
                     if (modelServerErrors >= LLM_MAX_SERVER_RETRIES) {
                         if (!state.modelOverload) state.modelOverload = {};
-                        state.modelOverload[apiModel] = { streak: 2, streakAt: respTime, until: respTime + LLM_COOLDOWN_MODEL_503_MS };
+                        state.modelOverload[apiModel] = { streak: 2, streakAt: respTime, until: respTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_503_MS) };
                         llmSaveState(state);
                         if (mIdx < candidateModels.length - 1 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
                             break; // Trượt sang model dự phòng khi model hiện tại quá tải 500/502/503

@@ -1897,6 +1897,150 @@ test("57. v56: Multi-layer anti-repetition (short, near-dup, ABAB, cross-line, i
     return "v56 multi-layer dedup + safety guards + context echo strip OK";
 });
 
+test("58. v57: 3.5-flash-lite dynamic timeout (34s LOW vs 24s MINIMAL), 90s lite circuit breaker & 12s lite sync cap", () => {
+    const seenTimeouts = [];
+    const ctxBal = loadSandbox(
+        { api_key_lines: "k1", main_thinking_level: "balanced", free_tier_model_cascade: "true" },
+        {},
+        (_url, opts) => {
+            seenTimeouts.push(opts.timeout);
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] })
+            };
+        }
+    );
+    ctxBal.load("llm.js");
+    ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 45000);
+    ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 45000);
+    assert.strictEqual(seenTimeouts[0], 34000, "3.5-flash-lite with LOW thinking must get 34s cap");
+    assert.strictEqual(seenTimeouts[1], 42000, "4-hydrogen keeps 42s cap");
+
+    const ctxMin = loadSandbox(
+        { api_key_lines: "k1", main_thinking_level: "minimal", free_tier_model_cascade: "true" },
+        {},
+        (_url, opts) => {
+            seenTimeouts.push(opts.timeout);
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] })
+            };
+        }
+    );
+    ctxMin.load("llm.js");
+    ctxMin.llmRequest(["k1"], ctxMin.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 45000);
+    assert.strictEqual(seenTimeouts[2], 24000, "3.5-flash-lite with MINIMAL thinking keeps 24s cap");
+
+    // 90s lite circuit breaker on 503
+    const store503 = {};
+    const ctx503 = loadSandbox(
+        { api_key_lines: "k1\nk2", free_tier_model_cascade: "false" },
+        store503,
+        () => ({ ok: false, status: 503, text: () => JSON.stringify({ error: { message: "overloaded" } }) })
+    );
+    ctx503.load("llm.js");
+    const t0 = Date.now();
+    ctx503.llmRequest(["k1", "k2"], ctx503.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 20000);
+    const st503 = JSON.parse(store503.gemini_ft_state_v2);
+    const liteUntil = st503.modelOverload["gemini-3.5-flash-lite"].until;
+    assert.ok(liteUntil - t0 <= 95000 && liteUntil - t0 >= 80000, "flash-lite 503 cooldown must be ~90s");
+
+    // 12s lite sync cap
+    const syncTimeouts = [];
+    const ctxSync = loadSandbox(
+        { api_key_lines: "k1", deepseek_context_engine: "false", use_context_bridge: "true", context_sync_interval: "1", deepseek_memory_interval: "4" },
+        { gemini_ctx_tick_v1_b1: "1" },
+        (_url, opts) => {
+            syncTimeouts.push(opts.timeout);
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"story_state":"[BỐI CẢNH] Đang ở phòng thí nghiệm rộng lớn."}' }] } }] })
+            };
+        }
+    );
+    ctxSync.load("llm.js");
+    ctxSync.llmDeepSeekSyncContextAndMemory("b1", "orig", "trans", "tiếng Trung", "tiếng Việt", "", 25000, ["k1"], "gemini-3.5-flash-lite");
+    assert.strictEqual(syncTimeouts[0], 12000, "lite story_state sync must be capped at 12s");
+
+    return "34s/24s dynamic timeout + 90s lite CB + 12s lite sync cap OK";
+});
+
+test("59. v57: Lite Prompt Diet, frequency-prioritized glossary, leakCount=1 line patch & '..' sanitizer", () => {
+    const promptsByModel = {};
+    const longBridge = "Đoạn đầu rất dài để kiểm tra cắt gọn cho model lite. ".repeat(10) + "Câu cuối cùng của chương trước.";
+    const ctx = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "true", deepseek_memory_interval: "0", use_translation_memory: "true" },
+        { gemini_ctx_bridge_v1_b_v57: longBridge },
+        (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            const sys = body.systemInstruction && body.systemInstruction.parts[0].text;
+            const userTxt = body.contents[0].parts[0].text;
+            if (userTxt.indexOf('"items"') >= 0) {
+                return {
+                    ok: true,
+                    status: 200,
+                    text: () => JSON.stringify({
+                        candidates: [{
+                            finishReason: "STOP",
+                            content: { parts: [{ text: '{"items":[{"id":"1","translation":"Ta không biết."}]}' }] }
+                        }]
+                    })
+                };
+            }
+            promptsByModel.main = sys;
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: { parts: [{ text: "Lâm Ngự bước vào.. phòng.\nTôi không biết.\nLê Niệm gật đầu." }] }
+                    }]
+                })
+            };
+        },
+        {
+            localBook: {
+                getInfo: () => ({ id: "b_v57", lastReadChapterIndex: 1 }),
+                getNames: () => ({}),
+                getQtNames: () => ({ "次要": "Thứ Yếu", "林御": "Lâm Ngự" }),
+                getQtVietPhrases: () => ({})
+            }
+        }
+    );
+    ctx.load("translate.js");
+    const chapterText = "次要。\n林御，林御，林御，林御，林御。";
+    const resLite = ctx.execute(chapterText, "zh", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    const liteSys = promptsByModel.main;
+    assert.strictEqual(resLite.ok, true);
+    assert.ok(resLite.data.indexOf("Tôi") < 0 && resLite.data.indexOf("Ta không biết.") >= 0, "leakCount=1 must trigger line patch");
+    assert.ok(resLite.data.indexOf("vào... phòng.") >= 0, "'..' must be normalized to '...'");
+    assert.ok(liteSys.indexOf("Lâm Ngự") < liteSys.indexOf("Thứ Yếu"), "Higher-frequency term must appear first in glossary");
+
+    const ctxHeavy = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "true", deepseek_memory_interval: "0", use_translation_memory: "true" },
+        { gemini_ctx_bridge_v1_b_v57: longBridge },
+        (_url, opts) => {
+            const body = JSON.parse(opts.body);
+            promptsByModel.heavy = body.systemInstruction.parts[0].text;
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Lâm Ngự gật đầu." }] } }] })
+            };
+        },
+        { localBook: { getInfo: () => ({ id: "b_v57", lastReadChapterIndex: 1 }), getNames: () => ({}), getQtNames: () => ({}), getQtVietPhrases: () => ({}) } }
+    );
+    ctxHeavy.load("translate.js");
+    ctxHeavy.execute("林御点头。", "zh", "vi", "chapterContent", "gemini-4-hydrogen", "vo-han-luu");
+    assert.ok(liteSys.length < promptsByModel.heavy.length, "Lite Prompt Diet must produce shorter systemInstruction than 4-hydrogen");
+
+    return "Lite Prompt Diet + freq glossary + leakCount=1 patch + '..' sanitizer OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {
