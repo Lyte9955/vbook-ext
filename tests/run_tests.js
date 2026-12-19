@@ -2420,6 +2420,39 @@ tests.push({
     }
 });
 
+// 67. Cross-paragraph non-adjacent A -> B -> A dedup (Ch. 946) + negative guards
+tests.push({
+    name: "67. Cross-paragraph non-adjacent A -> B -> A dedup (Ch. 946) & negative guards",
+    fn: () => {
+        const ctx = loadSandbox({}, {});
+        ctx.load("translate.js");
+
+        // 67a: Exact Ch. 946 screenshot case (A in paragraph 3, B + A + C in paragraph 4)
+        const sentA = "Dù sao, cường độ 【Phó bản】 mà Tứ Nguyệt trải qua, đều là cường độ “Nhị Giai” bình thường.";
+        const sentB = "Cho dù bản thân đã thể hiện thực lực, nàng cũng sẽ không suy diễn mọi điềm báo theo hướng “khả năng tồi tệ nhất”.";
+        const sentC = "Nhưng Lâm Ngự biết rõ 【Phó bản】 bản thân tham gia kỳ lạ nhường nào.";
+        const origCh946 = "毕竟，四月所经历的【副本】强度、都是正常『二阶』的强度。\n即使自己展露了实力，她也不会把这个【副本】之中遇到的每一个征兆都向着“最坏的可能性”上去考虑。\n但是林御清楚自己参与的【副本】有离奇。";
+        const deduped946 = ctx.dedupConsecutiveRepetitions(sentA + "\n" + sentB + " " + sentA + " " + sentC, origCh946);
+        assert.strictEqual(deduped946.split(sentA).length - 1, 1, "Must remove cross-paragraph A -> B -> A duplicate");
+        assert.ok(deduped946.indexOf(sentB) >= 0 && deduped946.indexOf(sentC) >= 0, "Must keep B and C");
+
+        // 67b: Non-adjacent [A, B, A] inside a single paragraph
+        const singlePara = sentA + " " + sentB + " " + sentA;
+        const dedupedSingle = ctx.dedupConsecutiveRepetitions(singlePara, origCh946);
+        assert.strictEqual(dedupedSingle.split(sentA).length - 1, 1, "Must remove intra-paragraph A -> B -> A duplicate");
+
+        // 67c: Negative guards — short dialogue repeat & intentional Chinese original repeat
+        const shortDialog = "“Không thể nào!”\nHắn bước tới một bước.\n“Không thể nào!”";
+        assert.strictEqual(ctx.dedupConsecutiveRepetitions(shortDialog, "“不可能！”\n他走了一步。\n“不可能！”"), shortDialog, "Short dialogue repeat must stay");
+
+        const origIntentional = "这是一段故意重复的长句子，用来表达人物内心的执念。\n中间隔着另一句完全不同的话。\n这是一段故意重复的长句子，用来表达人物内心的执念。";
+        const viIntentional = "Đây là một câu dài cố ý lặp lại để thể hiện chấp niệm trong lòng nhân vật.\nỞ giữa xen vào một câu hoàn toàn khác.\nĐây là một câu dài cố ý lặp lại để thể hiện chấp niệm trong lòng nhân vật.";
+        assert.strictEqual(ctx.dedupConsecutiveRepetitions(viIntentional, origIntentional), viIntentional, "Intentional original repeat must stay");
+
+        return "Cross-paragraph A->B->A dedup + intra-para + negative guards OK";
+    }
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

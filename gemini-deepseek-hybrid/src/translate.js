@@ -1761,6 +1761,7 @@ function dedupConsecutiveRepetitions(text, original) {
 
     var origHasDupLine = false;
     var origHasDupSent = false;
+    var origHasWindowDupSent = false;
     if (original) {
         var origStr = String(original).replace(/\r\n?/g, "\n");
         var oLines = origStr.split("\n");
@@ -1776,17 +1777,52 @@ function dedupConsecutiveRepetitions(text, original) {
         }
         var oSents = origStr.split(/[。！？\n]+/);
         var prevOSent = "";
+        var origRecent = [];
         for (var osi = 0; osi < oSents.length; osi++) {
             var curOSent = oSents[osi].trim();
             if (!curOSent) continue;
             if (curOSent.length >= 6 && curOSent === prevOSent) {
                 origHasDupSent = true;
-                break;
+            }
+            if (curOSent.length >= 10) {
+                if (origRecent.indexOf(curOSent) >= 0) {
+                    origHasWindowDupSent = true;
+                }
+                origRecent.push(curOSent);
+                if (origRecent.length > 4) origRecent.shift();
             }
             prevOSent = curOSent;
         }
     }
     var allowSentenceDedup = !origHasDupSent;
+    var allowWindowDedup = !origHasDupSent && !origHasWindowDupSent;
+    var recentSents = [];
+
+    function isWindowDuplicate(seg) {
+        if (!allowWindowDedup) return false;
+        var segNorm = dedupNormalizeKey(seg);
+        if (!segNorm || segNorm.length < 24) return false;
+        var segWords = segNorm.split(" ").length;
+        if (segWords < 5) return false;
+        for (var w = 0; w < recentSents.length; w++) {
+            var prev = recentSents[w];
+            if (prev.norm === segNorm) return true;
+            if (segNorm.length >= 36 && segWords >= 8 && prev.norm.length >= 36 && prev.words >= 8 &&
+                dedupAreSimilarSentences(prev.raw, seg, true)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    function pushRecentSent(seg) {
+        var n = dedupNormalizeKey(seg);
+        if (!n || n.length < 24) return;
+        var wCount = n.split(" ").length;
+        if (wCount < 5) return;
+        recentSents.push({ raw: seg, norm: n, words: wCount });
+        if (recentSents.length > 3) recentSents.shift();
+    }
 
     var lines = src.split("\n");
     var outLines = [];
@@ -1873,6 +1909,49 @@ function dedupConsecutiveRepetitions(text, original) {
                     }
                 }
             }
+        }
+
+        if (allowWindowDedup) {
+            var winSegs = dedupSplitSentences(trimmed);
+            if (winSegs.length > 0) {
+                var keptWin = [];
+                var inLineRecent = [];
+                for (var ws = 0; ws < winSegs.length; ws++) {
+                    var curWs = winSegs[ws];
+                    var dupInWindow = isWindowDuplicate(curWs);
+                    if (!dupInWindow && inLineRecent.length > 0) {
+                        var curWsNorm = dedupNormalizeKey(curWs);
+                        var curWsWords = curWsNorm ? curWsNorm.split(" ").length : 0;
+                        if (curWsNorm && curWsNorm.length >= 24 && curWsWords >= 5) {
+                            for (var il = 0; il < inLineRecent.length; il++) {
+                                if (inLineRecent[il].norm === curWsNorm ||
+                                    (curWsNorm.length >= 36 && curWsWords >= 8 && inLineRecent[il].norm.length >= 36 && inLineRecent[il].words >= 8 &&
+                                     dedupAreSimilarSentences(inLineRecent[il].raw, curWs, true))) {
+                                    dupInWindow = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (dupInWindow) continue;
+                    keptWin.push(curWs);
+                    var kwNorm = dedupNormalizeKey(curWs);
+                    if (kwNorm && kwNorm.length >= 24) {
+                        var kwWords = kwNorm.split(" ").length;
+                        if (kwWords >= 5) inLineRecent.push({ raw: curWs, norm: kwNorm, words: kwWords });
+                    }
+                }
+                if (keptWin.length === 0) continue;
+                if (keptWin.length < winSegs.length) {
+                    trimmed = keptWin.join(" ").trim();
+                    line = trimmed;
+                }
+            }
+        }
+
+        var finalSegsForWindow = dedupSplitSentences(trimmed);
+        for (var fw = 0; fw < finalSegsForWindow.length; fw++) {
+            pushRecentSent(finalSegsForWindow[fw]);
         }
 
         lastNonEmptyIdx = outLines.length;
@@ -3037,8 +3116,8 @@ function buildInstruction(text, from, to, source, style, customInstruction, memo
                     : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. ")) +
             "Nhiệm vụ: viết lại toàn bộ thành văn xuôi tiếng Việt mượt mà, đọc lâu và nghe TTS êm tai.\n" +
             "- Đảo lại trật tự ngữ pháp convert tiếng Trung sang tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết.\n" +
-            "- Mỗi câu/đoạn trong đầu vào chỉ biên tập đúng MỘT LẦN theo đúng trình tự; TUYỆT ĐỐI KHÔNG lặp lại cùng một câu hoặc diễn đạt lại cùng một ý hai lần liên tiếp.\n" +
-            "- Giữ nhất quán tên nhân vật, địa danh, thuật ngữ từ bản QT (tên phương Tây dùng dạng phổ thông), dịch nốt chữ Hán còn sót, giữ nguyên bố cục đoạn, ngoặc thoại “...” và khung hệ thống 【...】/[...].\n" +
+            "- Mỗi câu/đoạn trong đầu vào chỉ biên tập đúng MỘT LẦN theo đúng trình tự; TUYỆT ĐỐI KHÔNG lặp lại câu đã viết ở đoạn trước hay diễn đạt lại cùng một ý hai lần.\n" +
+            "- Giữ đúng ranh giới từng đoạn xuống dòng (KHÔNG gộp nhiều đoạn thành một), giữ nguyên ngoặc thoại “...” và khung hệ thống 【...】/[...], giữ nhất quán tên nhân vật/địa danh/thuật ngữ từ bản QT (tên phương Tây dùng dạng phổ thông), dịch nốt chữ Hán còn sót, tránh convert cứng \"đem ... mà ...\".\n" +
             "- Giữ chính xác các danh hiệu, chức nghiệp, kỹ năng, đạo cụ và tên riêng đã dịch chuẩn trong bản QT và <glossary>; CẤM tự đoán chữ đồng âm hay đổi sang từ khác (vd: cấm tự đổi \"Thần thâu\" thành \"Thần Túy\").\n" +
             "- Biên tập ĐẦY ĐỦ 100% từ dòng đầu tiên đến tận câu cuối cùng của đầu vào (kể cả đoạn kết chương, thông báo hệ thống cuối chương hay lời tác giả); TUYỆT ĐỐI KHÔNG dừng sớm hay cắt bớt đoạn cuối.\n\n" +
             "{style_prompt}\n\n{custom_instruction}\n\n{memory_prompt}\n\n" +
@@ -3434,7 +3513,7 @@ function buildQtPolishInstruction(baseInstruction, includeRaw, hasPronounLock, r
                 : "Đầu vào đã là bản dịch thô tiếng Việt (convert) từ QuickTranslator/VietPhrase, KHÔNG phải nguyên văn tiếng Trung. ")) +
         "Nhiệm vụ: viết lại toàn bộ thành văn xuôi tiếng Việt mượt mà, tự nhiên, đọc lâu và nghe TTS êm tai:\n" +
         "1) Giữ nhất quán tên nhân vật, địa danh, cảnh giới, thuật ngữ và danh xưng từ bản QT (nhưng tên/từ mượn phương Tây dùng dạng phổ thông như Holmes, sâm-panh, Tarot thay vì Hán Việt cứng); CẤM tự đoán chữ đồng âm hay đổi sang từ khác (vd: cấm tự đổi \"Thần thâu\" thành \"Thần Túy\").\n" +
-        "2) BẮT BUỘC đảo lại trật tự ngữ pháp convert tiếng Trung cho đúng tiếng Việt thuần khiết, bỏ mùi dịch máy; KHÔNG chép nguyên xi bản convert và KHÔNG thêm/bớt/tóm tắt tình tiết. Mỗi câu chỉ biên tập đúng MỘT LẦN, TUYỆT ĐỐI KHÔNG lặp lại cùng một câu hai lần liên tiếp và KHÔNG dừng sớm.\n" +
+        "2) BẮT BUỘC đảo lại trật tự ngữ pháp convert tiếng Trung cho đúng tiếng Việt thuần khiết, bỏ mùi dịch máy (tránh \"đem ... mà ...\"); KHÔNG chép nguyên xi bản convert, KHÔNG gộp nhiều đoạn xuống dòng thành một và KHÔNG thêm/bớt/tóm tắt tình tiết. Mỗi câu chỉ biên tập đúng MỘT LẦN, TUYỆT ĐỐI KHÔNG lặp lại câu đã viết ở đoạn trước và KHÔNG dừng sớm.\n" +
         "3) Dịch nốt mọi chữ Hán còn sót (nếu có) và giữ nguyên bố cục đoạn, ngoặc thoại “...”, khung hệ thống 【...】/[...]" +
         (hasPronounLock ? "; tuân thủ tuyệt đối <hard_pronoun_lock> ở cuối.\n" : ".\n") +
         "4) Chỉ trả về bản biên tập tiếng Việt hoàn chỉnh, không lặp lại thẻ <raw_chinese>/<qt_draft> và không giải thích.";
