@@ -31,16 +31,16 @@ var LLM_COOLDOWN_RPM_MS = 62000;
 var LLM_COOLDOWN_AUTH_MS = 86400000;
 var LLM_COOLDOWN_SERVER_MS = 15000;
 var LLM_COOLDOWN_MODEL_DEAD_MS = 3600000;
-var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 240000;
+var LLM_COOLDOWN_MODEL_OVERLOAD_MS = 120000;
 var LLM_COOLDOWN_LITE_OVERLOAD_MS = 90000;
-var LLM_COOLDOWN_MODEL_503_MS = 180000;
+var LLM_COOLDOWN_MODEL_503_MS = 120000;
 var LLM_MAX_NETWORK_RETRIES = 2;
 var LLM_MAX_TOTAL_NETWORK_RETRIES = 4;
 var LLM_MAX_SERVER_RETRIES = 2;
 var LLM_MAX_TOTAL_SERVER_RETRIES = 4;
 var LLM_MAX_ATTEMPTS_PER_MODEL = 6;
 var LLM_MAX_TOTAL_ATTEMPTS = 10;
-var LLM_MAX_WALL_MS = 95000;            // Trần cứng 95s để model chính 32s vẫn còn >=18s trượt sang model dự phòng
+var LLM_MAX_WALL_MS = 95000;            // Trần cứng 95s để model chính 36s vẫn còn >=14s trượt sang model dự phòng
 
 var LLM_SAFETY_SETTINGS = [
     { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
@@ -1273,7 +1273,8 @@ function llmLoadState(now) {
                     state.modelOverload[om] = {
                         streak: ovStreak,
                         streakAt: ovStreak > 0 ? ovStreakAt : 0,
-                        until: ovUntil
+                        until: ovUntil,
+                        reason: ov.reason ? String(ov.reason) : ""
                     };
                 }
             }
@@ -1358,7 +1359,8 @@ function llmSaveState(state) {
                     compact.modelOverload[om] = {
                         streak: ovStreak,
                         streakAt: ovStreak > 0 ? ovStreakAt : 0,
-                        until: ovUntil
+                        until: ovUntil,
+                        reason: ov.reason ? String(ov.reason) : ""
                     };
                 }
             }
@@ -1930,7 +1932,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         Number(payloadObj.generationConfig.thinkingConfig.thinkingBudget) > 0)
                 )
             );
-            var capLimit = isLiteModel ? (isLiteThinking ? 34000 : 24000) : (hasFallbackModel ? 32000 : 42000);
+            var capLimit = isLiteModel ? (isLiteThinking ? 34000 : 24000) : (hasFallbackModel ? 36000 : 42000);
             var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var gemFetchOpts = {
                 method: "POST",
@@ -2105,8 +2107,9 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         }
                         curOv.streak = Number(curOv.streak || 0) + 1;
                         curOv.streakAt = respTime;
-                        if (curOv.streak >= 2 || (!isLiteModel && (respTime - reqTime) >= 25000)) {
+                        if (curOv.streak >= 2) {
                             curOv.until = respTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_OVERLOAD_MS);
+                            curOv.reason = "504";
                         }
                         state.modelOverload[apiModel] = curOv;
                         llmSaveState(state);
@@ -2133,9 +2136,32 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     }
                     if (modelServerErrors >= LLM_MAX_SERVER_RETRIES) {
                         if (!state.modelOverload) state.modelOverload = {};
-                        state.modelOverload[apiModel] = { streak: 2, streakAt: respTime, until: respTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_503_MS) };
+                        state.modelOverload[apiModel] = {
+                            streak: 2,
+                            streakAt: respTime,
+                            until: respTime + (isLiteModel ? LLM_COOLDOWN_LITE_OVERLOAD_MS : LLM_COOLDOWN_MODEL_503_MS),
+                            reason: String(statusCode || 503)
+                        };
                         llmSaveState(state);
                         if (mIdx < candidateModels.length - 1 && totalServerErrors < LLM_MAX_TOTAL_SERVER_RETRIES) {
+                            if (!isLiteModel) {
+                                var hasOtherHeavyOv = false;
+                                for (var ovK in state.modelOverload) {
+                                    if (!state.modelOverload.hasOwnProperty(ovK) || ovK === apiModel || ovK.indexOf("flash-lite") >= 0) continue;
+                                    if (state.modelOverload[ovK] && Number(state.modelOverload[ovK].until || 0) > respTime) {
+                                        hasOtherHeavyOv = true;
+                                        break;
+                                    }
+                                }
+                                if (hasOtherHeavyOv) {
+                                    for (var fIdx503 = mIdx + 1; fIdx503 < candidateModels.length; fIdx503++) {
+                                        if (candidateModels[fIdx503].indexOf("flash-lite") >= 0) {
+                                            mIdx = fIdx503 - 1;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             break; // Trượt sang model dự phòng khi model hiện tại quá tải 500/502/503
                         }
                         llmFlushDailyUsageErrors(pendingErrCounts, respTime);
@@ -2197,6 +2223,9 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                 delete state.modelOverload[apiModel];
             }
             state.stickyByBook[bookSlot] = item.fp;
+            if (state.modelOverload && state.modelOverload[apiModel]) {
+                delete state.modelOverload[apiModel];
+            }
             llmSaveState(state);
             llmFlushDailyUsageErrors(pendingErrCounts, respTime);
             var parsed = llmExtractGeminiOutput(data);

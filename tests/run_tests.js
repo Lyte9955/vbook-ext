@@ -91,7 +91,8 @@ test("2. Circuit Breaker skips overloaded heavy model on next chapter", () => {
     const keys = Array.from({ length: 60 }, (_, i) => "AIza60_" + (i + 1));
     assert.strictEqual(ctx.llmRequest(keys, ctx.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000).error, "");
     assert.strictEqual(ctx.llmRequest(keys, ctx.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000).error, "");
-    assert.deepStrictEqual(called, ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash"]);
+    assert.strictEqual(ctx.llmRequest(keys, ctx.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000).error, "");
+    assert.deepStrictEqual(called, ["gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.5-flash-lite", "gemini-3.8-flash"]);
     return called.join(" -> ");
 });
 
@@ -1424,7 +1425,7 @@ test("48. v51: Lazy fetch() timing measures response.text(), triggers heavy over
     assert.strictEqual(gemCalls, 2, "Must hand off to DeepSeek after 2 slow 504s");
     assert.ok(dsTimeoutSeen >= 40000, "DeepSeek rescue must receive >= 40s timeout within 95s ceiling after slow Gemini 504s");
     const st = JSON.parse(store.gemini_ft_state_v2);
-    assert.ok(st.modelOverload["gemini-3.8-flash"] && st.modelOverload["gemini-3.8-flash"].until > now, "Heavy model 26s lazy 504 must activate overload on 1st hit");
+    assert.ok(st.modelOverload["gemini-3.8-flash"] && st.modelOverload["gemini-3.8-flash"].streak === 1 && !st.modelOverload["gemini-3.8-flash"].until, "1st 504 must record streak=1 without locking all 60 keys");
     const errs = JSON.parse(store.gemini_recent_errors_v1);
     assert.ok(errs.some((e) => e.stage === "RESCUE" && e.detail.includes("(26s")), "Error log must record real elapsed seconds (26s), not 0s");
     return "Lazy fetch timing + >=55s DeepSeek rescue OK";
@@ -1647,7 +1648,7 @@ test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium)
         return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
     });
     ctxBal.load("llm.js");
-    assert.strictEqual(ctxBal.LLM_COOLDOWN_MODEL_OVERLOAD_MS, 240000, "Overload cooldown must be 4 minutes (240000ms)");
+    assert.strictEqual(ctxBal.LLM_COOLDOWN_MODEL_OVERLOAD_MS, 120000, "Overload cooldown must be 2 minutes (120000ms)");
 
     const bHyd = ctxBal.llmBuildBody("gemini-4-hydrogen", "sys", "txt", {});
     const bLite = ctxBal.llmBuildBody("gemini-3.5-flash-lite", "sys", "txt", {});
@@ -1665,7 +1666,7 @@ test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium)
     });
     ctxCap.load("llm.js");
     ctxCap.llmRequest(["k1"], ctxCap.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000);
-    assert.strictEqual(seenHeavyTimeout, 32000, "Heavy model timeout cap with fallback must be 32000ms");
+    assert.strictEqual(seenHeavyTimeout, 36000, "Heavy model timeout cap with fallback must be 36000ms");
 
     const ctxAuto = loadSandbox({ main_thinking_level: "auto" }, {});
     ctxAuto.load("llm.js");
@@ -1915,7 +1916,7 @@ test("58. v57: 3.5-flash-lite dynamic timeout (34s LOW vs 24s MINIMAL), 90s lite
     ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 45000);
     ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 45000);
     assert.strictEqual(seenTimeouts[0], 34000, "3.5-flash-lite with LOW thinking must get 34s cap");
-    assert.strictEqual(seenTimeouts[1], 32000, "4-hydrogen with fallback uses 32s cap");
+    assert.strictEqual(seenTimeouts[1], 36000, "4-hydrogen with fallback uses 36s cap");
 
     const ctxMin = loadSandbox(
         { api_key_lines: "k1", main_thinking_level: "minimal", free_tier_model_cascade: "true" },
@@ -2096,10 +2097,12 @@ test("60. v58: gemini-helium registration, normalization, thinkingLevel, temp om
     const keys = ["AIzaH_1", "AIzaH_2"];
     const r1 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
     const r2 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
+    const r3 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
     assert.strictEqual(r1.error, "");
     assert.strictEqual(r2.error, "");
-    assert.strictEqual(seenTimeouts[0], 32000, "gemini-helium with fallback must get 32s heavy timeout cap");
-    assert.deepStrictEqual(called, ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]);
+    assert.strictEqual(r3.error, "");
+    assert.strictEqual(seenTimeouts[0], 36000, "gemini-helium with fallback must get 36s heavy timeout cap");
+    assert.deepStrictEqual(called, ["gemini-helium", "gemini-3.5-flash-lite", "gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]);
     return "gemini-helium registered, MINIMAL/LOW/MEDIUM thinking, 42s cap & cascade OK";
 });
 
@@ -2450,6 +2453,83 @@ tests.push({
         assert.strictEqual(ctx.dedupConsecutiveRepetitions(viIntentional, origIntentional), viIntentional, "Intentional original repeat must stay");
 
         return "Cross-paragraph A->B->A dedup + intra-para + negative guards OK";
+    }
+});
+
+// 68. v61: 2-hit 504 circuit breaker (1st hit no-lock), 2m cooldown, 503 domino guard & status-check 503/504 labels
+tests.push({
+    name: "68. v61: 2-hit 504 circuit breaker, 2m cooldown, 503 domino guard & status-check labels",
+    fn: () => {
+        const store = {};
+        const modelsCalled = [];
+        const ctx = loadSandbox(
+            {
+                api_key_lines: "AIzaKeyOne00001\nAIzaKeyTwo00002",
+                free_tier_model_cascade: "true"
+            },
+            store,
+            (url) => {
+                const m = url.match(/models\/([^:]+):/);
+                const modelId = m ? m[1] : "";
+                modelsCalled.push(modelId);
+                if (modelId === "gemini-helium") {
+                    return { ok: false, status: 504, text: () => JSON.stringify({ error: { message: "504 timeout" } }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
+            }
+        );
+        ctx.load("llm.js");
+
+        // 1st 504 on gemini-helium: jumps to flash-lite for current chapter, but does NOT lock gemini-helium for key #2
+        const r1 = ctx.llmRequest(["AIzaKeyOne00001", "AIzaKeyTwo00002"], ctx.llmBuildBody("gemini-helium", "sys", "hi", {}), 40000);
+        assert.strictEqual(r1.text, "OK");
+        assert.strictEqual(modelsCalled[0], "gemini-helium");
+        assert.strictEqual(modelsCalled[1], "gemini-3.5-flash-lite");
+        const st1 = JSON.parse(store.gemini_ft_state_v2);
+        assert.strictEqual(st1.modelOverload["gemini-helium"].streak, 1);
+        assert.ok(!st1.modelOverload["gemini-helium"].until, "1st 504 must not lock gemini-helium");
+
+        // 2nd 504 on gemini-helium (next chapter / key #2): now locks gemini-helium for 2 minutes (120000ms) with reason "504"
+        const r2 = ctx.llmRequest(["AIzaKeyOne00001", "AIzaKeyTwo00002"], ctx.llmBuildBody("gemini-helium", "sys", "hi", {}), 40000);
+        assert.strictEqual(r2.text, "OK");
+        const st2 = JSON.parse(store.gemini_ft_state_v2);
+        assert.strictEqual(st2.modelOverload["gemini-helium"].reason, "504");
+        const lockMs = st2.modelOverload["gemini-helium"].until - st2.modelOverload["gemini-helium"].streakAt;
+        assert.strictEqual(lockMs, 120000, "Heavy 504 cooldown must be 2 minutes (120000ms)");
+
+        // 503 domino guard + status-check 503/504 labels
+        const store503 = {};
+        const seq503 = [];
+        const ctx503 = loadSandbox(
+            { api_key_lines: "AIzaKeyOne00001\nAIzaKeyTwo00002", free_tier_model_cascade: "true" },
+            store503,
+            (url) => {
+                const m = url.match(/models\/([^:]+):/);
+                const modelId = m ? m[1] : "";
+                seq503.push(modelId);
+                if (modelId === "gemini-helium") {
+                    return { ok: false, status: 503, text: () => JSON.stringify({ error: { message: "overloaded" } }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK-LITE" }] } }] }) };
+            }
+        );
+        ctx503.load("llm.js");
+        const st503 = ctx503.llmLoadState();
+        const now503 = Date.now();
+        st503.modelOverload = { "gemini-4-hydrogen": { streak: 2, streakAt: now503, until: now503 + 120000, reason: "504" } };
+        ctx503.llmSaveState(st503);
+
+        const r503 = ctx503.llmRequest(["AIzaKeyOne00001", "AIzaKeyTwo00002"], ctx503.llmBuildBody("gemini-helium", "sys", "hi", {}), 40000);
+        assert.strictEqual(r503.text, "OK-LITE");
+        assert.strictEqual(seq503[seq503.length - 1], "gemini-3.5-flash-lite", "503 domino guard must jump straight to flash-lite");
+        assert.ok(seq503.indexOf("gemini-3.8-flash") < 0 && seq503.indexOf("gemini-3.6-flash") < 0, "Must skip other heavy models on 503 domino");
+
+        ctx503.load("status-check.js");
+        const statusRes = ctx503.execute();
+        assert.strictEqual(statusRes.ok, true);
+        assert.ok(statusRes.data.indexOf("gemini-4-hydrogen (504, còn ~") >= 0, "status-check must show 504 reason");
+        assert.ok(statusRes.data.indexOf("gemini-helium (503, còn ~") >= 0, "status-check must show 503 reason");
+        return "2-hit 504 CB, 2m cooldown, 503 domino guard & status-check labels OK";
     }
 });
 

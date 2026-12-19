@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v60");
+        lines.push("Phiên bản extension: v61");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -93,11 +93,12 @@ function execute() {
                 var ov = state.modelOverload[om];
                 if (ov && Number(ov.until || 0) > now) {
                     var remMin = Math.max(1, Math.ceil((Number(ov.until) - now) / 60000));
-                    ovList.push(om + " (còn ~" + remMin + "p)");
+                    var ovTag = ov.reason ? (String(ov.reason) + ", ") : "";
+                    ovList.push(om + " (" + ovTag + "còn ~" + remMin + "p)");
                 }
             }
             if (ovList.length > 0) {
-                lines.push("- Model đang tạm tránh do quá tải 504: " + ovList.join(", "));
+                lines.push("- Model đang tạm tránh do quá tải: " + ovList.join(", "));
             }
         }
         if (state.modelDead) {
