@@ -165,7 +165,7 @@ function translationDefaultStyleDefinitions() {
             description: "Cổ phong, cung đấu, gia đấu và tình cảm cổ đại",
             rule: "THỂ LOẠI NGÔN TÌNH CỔ ĐẠI:\n" +
                 "- Dùng văn phong cổ phong nhẹ, thanh nhã và dễ đọc; không biến thành văn ngôn tối nghĩa, không trộn từ hiện đại lộ liễu và không hoa mỹ hơn nguyên tác.\n" +
-                "- Giữ đúng tự xưng đặc thù khi nguyên tác viết rõ chữ Hán tương ứng (朕=trẫm, 臣=thần, 本宫=bổn cung, 奴婢=nô tỳ, 属下=thuộc hạ); không tự chế hay đổi vai xưng hô ngoài nguyên văn.\n" +
+                "- Giữ đúng tự xưng đặc thù khi nguyên tác viết rõ chữ Hán tương ứng theo <hard_pronoun_lock>; không tự chế hay đổi vai xưng hô ngoài nguyên văn.\n" +
                 "- Giữ chính xác thời điểm đổi thân phận và cách gọi: được phong, bị giáng, thành thân, vào cung, công khai hay riêng tư. Không đổi sớm tiến triển tình cảm hoặc tự thêm chemistry.\n" +
                 "- Chức quan, tước vị, phẩm cấp, lễ nghi, cung điện, phủ đệ, quan hệ họ hàng, tiền tệ và đơn vị cổ phải nhất quán; không Việt hóa văn hóa Trung Quốc.\n" +
                 "- Với xuyên không/trọng sinh, phân biệt rõ nội tâm hiện đại với lời nói cổ đại, tên và thân phận trước/sau; không làm lộ thông tin nguyên tác chưa tiết lộ."
@@ -178,7 +178,7 @@ function translationDefaultStyleDefinitions() {
                 "- Giữ đúng bối cảnh thời đại, thiết chế, lễ nghi, chức quan, tước vị, quân hàm, binh chủng, địa danh, niên hiệu, tiền tệ và đơn vị. Không hiện đại hóa tư duy, lời nói hoặc khái niệm nếu nguyên tác không chủ ý.\n" +
                 "- Phân biệt lời chiếu, tấu, quân lệnh, báo cáo, nghị sự và hội thoại riêng; mỗi loại cần mức trang trọng phù hợp nhưng vẫn dễ hiểu, không biến thành văn ngôn nặng nề.\n" +
                 "- Cảnh chiến trận phải giữ rõ phe, tướng, quân số, đội hình, địa hình, hướng tiến công, chuỗi mệnh lệnh và quan hệ nhân quả. Không tự sửa chiến thuật hoặc hợp lý hóa sai lầm của nhân vật.\n" +
-                "- Giữ đúng tự xưng triều chính/quân ngũ khi nguyên tác viết rõ chữ Hán tương ứng (trẫm, thần, mạt tướng, thuộc hạ); không suy tuổi hoặc giới tính từ chức vụ.\n" +
+                "- Giữ đúng tự xưng triều chính/quân ngũ khi nguyên tác viết rõ chữ Hán tương ứng theo <hard_pronoun_lock>; không suy tuổi hoặc giới tính từ chức vụ.\n" +
                 "- Nếu là lịch sử giả tưởng, giữ hệ thống riêng của tác phẩm; nếu nhắc nhân vật/sự kiện có thật, không tự bổ sung kiến thức ngoài văn bản."
         },
         {

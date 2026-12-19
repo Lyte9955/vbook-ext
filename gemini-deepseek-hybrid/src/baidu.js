@@ -75,7 +75,9 @@ function baiduRequestTranslation(text, from, to, retryCount) {
         return { text: "", error: "Baidu lỗi kết nối: " + String(eNet) };
     }
 
-    if (!response || !response.ok) {
+    var isOk = false;
+    try { isOk = Boolean(response && response.ok); } catch (eOk) { isOk = false; }
+    if (!isOk) {
         localStorage.removeItem(BAIDU_TOKEN_KEY);
         return baiduRequestTranslation(text, from, to, retryCount + 1);
     }
@@ -98,13 +100,15 @@ function baiduRequestTranslation(text, from, to, retryCount) {
             continue;
         }
 
-        if (!eventData.data) {
-            if (eventData.errno) rejected = true;
+        if (!eventData || !eventData.data) {
+            if (eventData && eventData.errno) rejected = true;
             continue;
         }
         if (eventData.data.event === "Translating" && eventData.data.list) {
             for (var j = 0; j < eventData.data.list.length; j++) {
-                translated += String(eventData.data.list[j].dst || "") + "\n";
+                if (eventData.data.list[j]) {
+                    translated += String(eventData.data.list[j].dst || "") + "\n";
+                }
             }
         }
     }
@@ -196,7 +200,9 @@ function baiduDetectLanguage(text) {
     } catch (eDet) {
         return "";
     }
-    if (!response.ok) return "";
+    var detOk = false;
+    try { detOk = Boolean(response && response.ok); } catch (eDetOk) { detOk = false; }
+    if (!detOk) return "";
 
     var data;
     try {

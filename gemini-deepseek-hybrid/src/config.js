@@ -163,7 +163,7 @@ function initializeTranslationPrompts() {
     try {
         var defaults = translationDefaultPrompts();
         var rows = [];
-        var total = localDatabase.count(TRANSLATION_PROMPT_SCOPE, TRANSLATION_PROMPT_TABLE);
+        var total = Number(localDatabase.count(TRANSLATION_PROMPT_SCOPE, TRANSLATION_PROMPT_TABLE)) || 0;
         if (total === 0) {
             for (var style in defaults) {
                 if (!defaults.hasOwnProperty(style)) continue;

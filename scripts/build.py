@@ -78,6 +78,16 @@ def pack_zip():
     print(f"[PACK] Wrote {OUT_ZIP} ({len(entries)} entries, {os.path.getsize(OUT_ZIP)} bytes).")
 
 
+def assert_version_sync():
+    root_data = json.load(open(ROOT_JSON, "r", encoding="utf-8"))
+    root_ver = root_data["data"][0]["version"] if "data" in root_data else root_data["version"]
+    ext_ver = json.load(open(INNER_JSON, "r", encoding="utf-8"))["metadata"]["version"]
+    status_txt = open(STATUS_JS, "r", encoding="utf-8").read()
+    if root_ver != ext_ver or f"Phiên bản extension: v{root_ver}" not in status_txt:
+        raise RuntimeError(f"Version mismatch: root={root_ver}, ext={ext_ver}")
+    print(f"[SYNC] Version v{root_ver} verified across plugin.json & status-check.js.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Build & test vBook Gemini + DeepSeek Hybrid extension.")
     parser.add_argument("--bump", action="store_true", help="Increment extension version by +1 before building.")
@@ -86,6 +96,7 @@ def main():
 
     if args.bump:
         bump_version()
+    assert_version_sync()
     run_checks(require_vbook=args.require_vbook)
     pack_zip()
 

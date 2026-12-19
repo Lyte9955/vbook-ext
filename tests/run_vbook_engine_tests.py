@@ -139,6 +139,10 @@ ES5_FORBIDDEN_PATTERNS = [
     ("ES6 `Object.assign(`", re.compile(r"\bObject\.assign\s*\(")),
     ("ES5+ `Date.now(` (use new Date().getTime())", re.compile(r"\bDate\.now\s*\(")),
     ("ES6 `.normalize(`", re.compile(r"\.normalize\s*\(")),
+    ("ES6 `for (... of ...)` loop", re.compile(r"\bfor\s*\([^;)]*\bof\b[^;)]*\)")),
+    ("ES6 spread/rest `...`", re.compile(r"(?:\[|\(|,)\s*\.\.\.[A-Za-z_$]")),
+    ("ES6 default parameter `function(a = ...)`", re.compile(r"\bfunction\s*[A-Za-z_$0-9]*\s*\([^)]*=[^)]*\)")),
+    ("Unquoted ES3 reserved property key (`default:`/`with:`)", re.compile(r"(?:^|[{,\s])(?:default|with)\s*:")),
 ]
 
 

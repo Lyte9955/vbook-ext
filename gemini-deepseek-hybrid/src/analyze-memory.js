@@ -153,11 +153,15 @@ function analysisCollectChapters(info, limit) {
 }
 
 function analysisChapterTitle(value, position) {
+    if (typeof value === "string" || (typeof value === "object" && value !== null && typeof value.charAt === "function")) {
+        var strVal = String(value).trim();
+        if (strVal) return strVal;
+    }
     if (value && value.raw) return String(value.raw);
     if (value && value[""]) return String(value[""]);
     if (value) {
         for (var key in value) {
-            if (value.hasOwnProperty(key) && value[key]) return String(value[key]);
+            if (Object.prototype.hasOwnProperty.call(value, key) && value[key]) return String(value[key]);
         }
     }
     return "Chương " + position;
@@ -230,7 +234,7 @@ function analysisRequest(apiKeys, chapter, text, blockIndex, blockCount, memoryC
     } else {
         result = llmRequest(
             apiKeys,
-            llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL" }),
+            llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true }),
             65000
         );
     }
@@ -296,7 +300,7 @@ function analysisParseEntities(value) {
 function analysisLoadMemory(bookId) {
     var memory = {};
     try {
-        var total = localDatabase.count(bookId, ANALYSIS_TABLE);
+        var total = Number(localDatabase.count(bookId, ANALYSIS_TABLE)) || 0;
         var rows = [];
         if (total > ANALYSIS_MAX_MEMORY_ROWS) {
             var half = Math.floor(ANALYSIS_MAX_MEMORY_ROWS / 2);
@@ -309,6 +313,7 @@ function analysisLoadMemory(bookId) {
             for (var a = 0; allRows && a < allRows.length; a++) rows.push(allRows[a]);
         }
         for (var index = 0; rows && index < rows.length; index++) {
+            if (!rows[index]) continue;
             var key = analysisOneLine(rows[index].key);
             if (!key) continue;
             memory[key] = analysisParseMemoryValue(rows[index].value);

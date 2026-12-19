@@ -1422,7 +1422,7 @@ test("48. v51: Lazy fetch() timing measures response.text(), triggers heavy over
     assert.strictEqual(res.error, "");
     assert.strictEqual(res.text, "Bản dịch cứu hộ DeepSeek thành công.");
     assert.strictEqual(gemCalls, 2, "Must hand off to DeepSeek after 2 slow 504s");
-    assert.ok(dsTimeoutSeen >= 55000, "DeepSeek rescue must receive >= 55s timeout even after slow Gemini 504s");
+    assert.ok(dsTimeoutSeen >= 40000, "DeepSeek rescue must receive >= 40s timeout within 95s ceiling after slow Gemini 504s");
     const st = JSON.parse(store.gemini_ft_state_v2);
     assert.ok(st.modelOverload["gemini-3.8-flash"] && st.modelOverload["gemini-3.8-flash"].until > now, "Heavy model 26s lazy 504 must activate overload on 1st hit");
     const errs = JSON.parse(store.gemini_recent_errors_v1);
@@ -1665,7 +1665,7 @@ test("52. v53: 1.3b main_thinking_level modes (balanced/auto/minimal/low/medium)
     });
     ctxCap.load("llm.js");
     ctxCap.llmRequest(["k1"], ctxCap.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 55000);
-    assert.strictEqual(seenHeavyTimeout, 42000, "Heavy model timeout cap must be 42000ms");
+    assert.strictEqual(seenHeavyTimeout, 32000, "Heavy model timeout cap with fallback must be 32000ms");
 
     const ctxAuto = loadSandbox({ main_thinking_level: "auto" }, {});
     ctxAuto.load("llm.js");
@@ -1915,7 +1915,7 @@ test("58. v57: 3.5-flash-lite dynamic timeout (34s LOW vs 24s MINIMAL), 90s lite
     ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-3.5-flash-lite", "s", "t", {}), 45000);
     ctxBal.llmRequest(["k1"], ctxBal.llmBuildBody("gemini-4-hydrogen", "s", "t", {}), 45000);
     assert.strictEqual(seenTimeouts[0], 34000, "3.5-flash-lite with LOW thinking must get 34s cap");
-    assert.strictEqual(seenTimeouts[1], 42000, "4-hydrogen keeps 42s cap");
+    assert.strictEqual(seenTimeouts[1], 32000, "4-hydrogen with fallback uses 32s cap");
 
     const ctxMin = loadSandbox(
         { api_key_lines: "k1", main_thinking_level: "minimal", free_tier_model_cascade: "true" },
@@ -2098,7 +2098,7 @@ test("60. v58: gemini-helium registration, normalization, thinkingLevel, temp om
     const r2 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
     assert.strictEqual(r1.error, "");
     assert.strictEqual(r2.error, "");
-    assert.strictEqual(seenTimeouts[0], 42000, "gemini-helium must get 42s heavy timeout cap");
+    assert.strictEqual(seenTimeouts[0], 32000, "gemini-helium with fallback must get 32s heavy timeout cap");
     assert.deepStrictEqual(called, ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]);
     return "gemini-helium registered, MINIMAL/LOW/MEDIUM thinking, 42s cap & cascade OK";
 });
@@ -2206,6 +2206,218 @@ test("62. v58: 3.5-flash-lite dictionary noun lock, Ng# corrupted-word & diacrit
     const repairedSafe = ctxLite.repairCorruptedVietnameseTokens(safeSample, "原文含 * 与 #1", "", { bookLocked: { "林御": "Lâm Ngự" } });
     assert.strictEqual(repairedSafe, safeSample, "Negative safety tokens must remain 100% untouched");
     return "QT-Polish noun lock + Ng#/diacritic repair + negative safety guards OK";
+});
+
+// 63. Multi-key Gemini 401/403 dead-key skip, allCooling anti-false-RPD, response.header retry-after & llmParseApiKeys
+tests.push({
+    name: "63. Multi-key Gemini 401/403 skip, allCooling anti-false-RPD, retry-after header & key parser",
+    fn: () => {
+        const keyCalls = [];
+        const ctx = loadSandbox(
+            {
+                api_key_lines: "\uFEFF# comment\n// another\nacc1: AIzaKeyDead0001 # note\n\"AIzaKeyGood0002\",\n\u200B",
+                free_tier_model_cascade: "false"
+            },
+            {},
+            (url, opts) => {
+                const k = opts.headers["x-goog-api-key"];
+                keyCalls.push(k);
+                if (k === "AIzaKeyDead0001") {
+                    return { ok: false, status: 403, text: () => JSON.stringify({ error: { message: "API_KEY_INVALID" } }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
+            }
+        );
+        ctx.load("llm.js");
+        const parsedKeys = ctx.llmParseApiKeys("\uFEFF# c1\n// c2\nacc1: AIzaKeyDead0001 # note\n\"AIzaKeyGood0002\",\n\u200B");
+        assert.strictEqual(JSON.stringify(parsedKeys), JSON.stringify(["AIzaKeyDead0001", "AIzaKeyGood0002"]), "llmParseApiKeys must strip BOM, ZWSP, comments, labels & quotes");
+
+        const r1 = ctx.llmRequest(parsedKeys, ctx.llmBuildBody("gemini-3.5-flash-lite", "sys", "hi", {}), 30000);
+        assert.strictEqual(r1.text, "OK");
+        assert.strictEqual(JSON.stringify(keyCalls), JSON.stringify(["AIzaKeyDead0001", "AIzaKeyGood0002"]));
+
+        keyCalls.length = 0;
+        const r2 = ctx.llmRequest(parsedKeys, ctx.llmBuildBody("gemini-3.5-flash-lite", "sys", "hi", {}), 30000);
+        assert.strictEqual(r2.text, "OK");
+        assert.strictEqual(JSON.stringify(keyCalls), JSON.stringify(["AIzaKeyGood0002"]), "Dead key must be skipped on next call");
+
+        const delayMs = ctx.llmParseRetryDelayMs({ header: (h) => (h.toLowerCase() === "retry-after" ? "42" : "") }, "", 62000);
+        assert.strictEqual(delayMs, 42000, "Must read vBook native response.header('retry-after')");
+
+        // allCooling > 5s on last model must not probe and escalate rpmStreak to rpd
+        const ctxCool = loadSandbox(
+            { api_key_lines: "AIzaCool0000001", free_tier_model_cascade: "false" },
+            {},
+            () => { throw new Error("Should not hit network when allCooling > 5s"); }
+        );
+        ctxCool.load("llm.js");
+        const st = ctxCool.llmLoadState();
+        const now = Date.now();
+        const fp = ctxCool.llmKeyFingerprint("AIzaCool0000001");
+        const bKey = ctxCool.llmBucketKey(fp, "gemini-3.5-flash-lite");
+        st.buckets[bKey] = { ts: [now - 1000], lastAt: now - 1000, coolUntil: now + 30000, coolReason: "rpm", rpmStreak: 1, rpmStreakAt: now - 1000 };
+        ctxCool.llmSaveState(st);
+        const rCool = ctxCool.llmRequest(["AIzaCool0000001"], ctxCool.llmBuildBody("gemini-3.5-flash-lite", "sys", "hi", {}), 30000);
+        assert.ok(rCool.error && rCool.error.length > 0, "Expected rate-limit error, got: " + rCool.error);
+        const stAfter = ctxCool.llmLoadState();
+        assert.ok(!stAfter.buckets[bKey] || stAfter.buckets[bKey].coolReason === "rpm", "Must not escalate to RPD");
+        return "401/403 skip, key parser, retry-after header & anti-false-RPD OK";
+    }
+});
+
+// 64. HTML gateway, partial SAFETY/MAX_TOKENS rescue, Cloudflare 524, truncated rescue block & DS 400 thinking
+tests.push({
+    name: "64. HTML gateway, partial SAFETY, Cloudflare 524, truncated DS rescue block & DS 400 thinking",
+    fn: () => {
+        let dsModels = [];
+        let dsAttempt = 0;
+        const ctx = loadSandbox(
+            {
+                api_key_lines: "AIzaGemKey00001",
+                deepseek_api_key_lines: "sk-ds-key-0001",
+                deepseek_rescue_fallback: "true",
+                deepseek_rescue_model: "deepseek-v4-pro",
+                deepseek_model: "deepseek-flash",
+                free_tier_model_cascade: "false"
+            },
+            {},
+            (url, opts) => {
+                if (url.indexOf("generativelanguage") >= 0) {
+                    return { ok: true, status: 200, text: () => "<!DOCTYPE html><html><body>502 Bad Gateway</body></html>" };
+                }
+                const body = JSON.parse(opts.body);
+                dsModels.push(body.model);
+                dsAttempt++;
+                if (dsAttempt === 1) {
+                    return { ok: false, status: 400, text: () => JSON.stringify({ error: { message: "thinking is unsupported" } }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "Bản dịch cứu hộ đầy đủ và mượt mà." } }] }) };
+            }
+        );
+        ctx.load("translate.js");
+        const resHtml = ctx.requestTranslation(["AIzaGemKey00001"], "gemini-3.5-flash-lite", "sys", "原文很短", 0.2, 4096, "b1", "zh-CN", "vi", "chapterContent", 30000, "原文很短", Date.now() + 85000);
+        assert.strictEqual(resHtml.error, "");
+        assert.strictEqual(resHtml.text, "Bản dịch cứu hộ đầy đủ và mượt mà.");
+        assert.strictEqual(JSON.stringify(dsModels), JSON.stringify(["deepseek-v4-pro", "deepseek-v4-pro"]), "DS 400 thinking retry must keep dsModel");
+
+        // Partial text with SAFETY finishReason must be treated as error
+        const parsedSafety = ctx.llmExtractGeminiOutput({
+            candidates: [{ finishReason: "SAFETY", content: { parts: [{ text: "Đoạn đầu chưa xong..." }] } }]
+        });
+        assert.strictEqual(parsedSafety.text, "");
+        assert.ok(parsedSafety.error.indexOf("SAFETY") >= 0);
+
+        // Cloudflare 524 classified as server & triggers DeepSeek rescue
+        const cls524 = ctx.llmClassifyError(524, "Cloudflare 524 A Timeout Occurred", null, Date.now());
+        assert.strictEqual(cls524.kind, "server");
+        assert.strictEqual(cls524.rotate, true);
+        assert.strictEqual(ctx.llmShouldDeepSeekRescue("Gemini HTTP 524 (10s)", ""), true);
+
+        // Truncated DeepSeek rescue must be blocked by detectChapterTruncation
+        const longOrig = new Array(60).join("这是一段很长的中文原文内容，用来测试截断检测。\n");
+        const ctxTrunc = loadSandbox(
+            { api_key_lines: "AIzaGemKey00001", deepseek_api_key_lines: "sk-ds-key-0001", deepseek_rescue_fallback: "true", free_tier_model_cascade: "false" },
+            {},
+            (url) => {
+                if (url.indexOf("generativelanguage") >= 0) {
+                    return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "MAX_TOKENS", content: { parts: [{ text: "Ngắn" }] } }] }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: "Bản dịch quá ngắn bị cụt." } }] }) };
+            }
+        );
+        ctxTrunc.load("translate.js");
+        const resTrunc = ctxTrunc.requestTranslation(["AIzaGemKey00001"], "gemini-3.5-flash-lite", "sys", longOrig, 0.2, 4096, "b1", "zh-CN", "vi", "chapterContent", 30000, longOrig, Date.now() + 85000);
+        assert.ok(resTrunc.error && resTrunc.error.length > 0, "Truncated DeepSeek rescue must not succeed");
+        return "HTML gateway, partial SAFETY, 524, truncated rescue block & DS 400 thinking OK";
+    }
+});
+
+// 65. [RETRY] repair/strip, non-empty Response.success guard & context_bridge protection
+tests.push({
+    name: "65. [RETRY] repair/strip, non-empty Response.success guard & context_bridge protection",
+    fn: () => {
+        const store65 = {};
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaGemKey00001", use_context_bridge: "true" },
+            store65,
+            (url, opts) => {
+                const body = JSON.parse(opts.body);
+                const userTxt = body.contents[0].parts[0].text;
+                if (userTxt.indexOf("items") >= 0) {
+                    return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"items":[{"id":"1","translation":"Dòng hai đã vá."}]}' }] } }] }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Dòng một.\n[RETRY]\nDòng ba." }] } }] }) };
+            }
+        );
+        ctx.load("translate.js");
+        store65[ctx.LLM_CONTEXT_BRIDGE_PREFIX + "book_test"] = "Cầu nối chương trước rất tốt và đầy đủ nội dung.";
+        const res = ctx.execute("第一行。\n第二行。\n第三行。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "tu-nhien");
+        assert.strictEqual(res.ok, true);
+        assert.ok(res.data.indexOf("[RETRY]") < 0, "[RETRY] must never leak");
+        assert.ok(res.data.indexOf("Dòng hai đã vá.") >= 0);
+        // Short output (<250 chars) must NOT overwrite existing context_bridge
+        assert.strictEqual(store65[ctx.LLM_CONTEXT_BRIDGE_PREFIX + "book_test"], "Cầu nối chương trước rất tốt và đầy đủ nội dung.");
+
+        // Output that becomes empty after sanitizing (e.g. standalone '---' markdown rule) must return Response.error, never Response.success("")
+        const ctxEmpty = loadSandbox(
+            { api_key_lines: "AIzaGemKey00001" },
+            {},
+            () => ({ ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "---" }] } }] }) })
+        );
+        ctxEmpty.load("translate.js");
+        const resEmpty = ctxEmpty.execute("第一行。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "tu-nhien");
+        assert.strictEqual(resEmpty.ok, false, "Empty post-processed output must return Response.error");
+        return "[RETRY] repair, non-empty guard & context_bridge protection OK";
+    }
+});
+
+// 66. TOC [L0] alignment, <prose_examples>/<raw_chinese> strip, Rhino Java Map/String & baidu.js safety
+tests.push({
+    name: "66. TOC [L0] alignment, wrapper strip, Rhino Java Map/String & baidu.js safety",
+    fn: () => {
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaGemKey00001" },
+            {},
+            () => ({
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: { parts: [{ text: "<prose_examples>ex</prose_examples>\n<raw_chinese>line1\nline2</raw_chinese>\n[L0] Chương 1\n[L1] Chương 1" }] }
+                    }]
+                })
+            })
+        );
+        ctx.load("translate.js");
+        const tocRes = ctx.execute("第一章\n第二章", "zh-CN", "vi", "tableOfContent", "gemini-3.5-flash-lite", "tu-nhien");
+        assert.strictEqual(tocRes.ok, true);
+        assert.strictEqual(tocRes.data.split("\n").length, 2, "TOC line count must be preserved");
+        assert.ok(tocRes.data.indexOf("prose_examples") < 0 && tocRes.data.indexOf("raw_chinese") < 0);
+
+        // Rhino Java Map (no hasOwnProperty) & boxed String coercion
+        const javaMap = Object.create(null);
+        javaMap["林御"] = { toString: () => "Lâm Ngự" };
+        const plain = ctx.copyPlainMap(javaMap);
+        assert.strictEqual(typeof plain["林御"], "string");
+        assert.strictEqual(plain["林御"], "Lâm Ngự");
+
+        ctx.load("analyze-memory.js");
+        assert.strictEqual(ctx.analysisChapterTitle("Chương 1: Khởi đầu", 1), "Chương 1: Khởi đầu");
+        const javaTitleMap = Object.create(null);
+        javaTitleMap.name = "Chương 2: Tiếp diễn";
+        assert.strictEqual(ctx.analysisChapterTitle(javaTitleMap, 2), "Chương 2: Tiếp diễn");
+
+        // baidu.js null / throwing response.ok safety
+        const ctxBaidu = loadSandbox(
+            {},
+            {},
+            () => ({ get ok() { throw new Error("lazy socket error"); } })
+        );
+        ctxBaidu.load("baidu.js");
+        assert.strictEqual(ctxBaidu.baiduDetectLanguage("你好"), "", "baiduDetectLanguage must not throw on lazy .ok");
+        return "TOC alignment, wrapper strip, Rhino Map/String & baidu.js safety OK";
+    }
 });
 
 let passed = 0;

@@ -8,7 +8,7 @@ var LLM_TEMPERATURE_NOTE = "; Gemini 3.x/4/Helium khi bật suy luận sẽ tự
 var DS_DEFAULT_ENDPOINT = "https://api.gitapihub.com/v1/chat/completions";
 var DS_DEFAULT_MODEL = "deepseek-flash";
 var DS_AUTH_STATUSES = { 401: true, 402: true, 403: true };
-var DS_ROTATE_STATUSES = { 429: true, 500: true, 502: true, 503: true, 504: true };
+var DS_ROTATE_STATUSES = { 429: true, 500: true, 502: true, 503: true, 504: true, 520: true, 521: true, 522: true, 523: true, 524: true, 525: true, 526: true };
 var DS_COOLDOWN_AUTH_MS = 6 * 3600000;
 
 var LLM_STATE_KEY = "gemini_ft_state_v2";
@@ -40,7 +40,7 @@ var LLM_MAX_SERVER_RETRIES = 2;
 var LLM_MAX_TOTAL_SERVER_RETRIES = 4;
 var LLM_MAX_ATTEMPTS_PER_MODEL = 6;
 var LLM_MAX_TOTAL_ATTEMPTS = 10;
-var LLM_MAX_WALL_MS = 95000;            // Trần cứng 95s để model chính 38s vẫn còn >=55s trượt sang model dự phòng
+var LLM_MAX_WALL_MS = 95000;            // Trần cứng 95s để model chính 32s vẫn còn >=18s trượt sang model dự phòng
 
 var LLM_SAFETY_SETTINGS = [
     { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
@@ -245,14 +245,8 @@ function llmAddContextBridgeConfig(config) {
     };
 }
 
-function llmAddProviderConfig(config) {
-    llmAddGeminiConfig(config);
-    llmAddDeepSeekConfig(config);
-    llmAddContextBridgeConfig(config);
-}
-
 function llmParseApiKeys(raw) {
-    var text = String(raw || "").trim();
+    var text = String(raw || "").replace(/[\uFEFF\u200B-\u200D\u2060]/g, "").trim();
     if (!text) return [];
     var lines;
     if (text.charAt(0) === "[") {
@@ -267,8 +261,22 @@ function llmParseApiKeys(raw) {
     }
     var keys = [];
     for (var i = 0; i < lines.length; i++) {
-        var key = String(lines[i] || "").trim();
-        if (key && keys.indexOf(key) === -1) keys.push(key);
+        var line = String(lines[i] || "").replace(/[\uFEFF\u200B-\u200D\u2060\u0000-\u001F\u007F]/g, "").trim();
+        if (!line || line.charAt(0) === "#" || line.indexOf("//") === 0) continue;
+        line = line.replace(/\s+(?:#|\/\/).*$/, "").trim();
+        line = line.replace(/^["']+/, "").replace(/["',;]+$/, "").trim();
+        if (line && !/^https?:\/\//i.test(line)) {
+            var sepIdx = line.indexOf(":");
+            var eqIdx = line.indexOf("=");
+            var splitIdx = (sepIdx > 0 && (eqIdx < 0 || sepIdx < eqIdx)) ? sepIdx : eqIdx;
+            if (splitIdx > 0 && splitIdx < line.length - 1) {
+                var rhs = line.substring(splitIdx + 1).replace(/^["'\s]+/, "").replace(/["',;\s]+$/, "");
+                if (/^[A-Za-z0-9._\-]{12,}$/.test(rhs)) {
+                    line = rhs;
+                }
+            }
+        }
+        if (line && keys.indexOf(line) === -1) keys.push(line);
     }
     return keys;
 }
@@ -572,7 +580,7 @@ function llmFetchTransport(url, opts, forceIsolated) {
         } catch (eIso) {
             isoErrMsg = String(eIso);
         }
-        if (forceIsolated || _LLM_HTTP_SCOPE_POISONED) {
+        if (forceIsolated) {
             var isoFailTime = new Date().getTime();
             return {
                 response: null,
@@ -585,6 +593,7 @@ function llmFetchTransport(url, opts, forceIsolated) {
                 isolated: true
             };
         }
+        _LLM_HTTP_SCOPE_POISONED = false;
     }
 
     var response;
@@ -771,6 +780,7 @@ function llmDeepSeekRequest(systemPrompt, userText, options, timeout) {
                         usedThinkingRetry = true;
                         maxAttempts++;
                     }
+                    if (triedCalls > 0) triedCalls--;
                     continue;
                 }
             }
@@ -856,7 +866,7 @@ function llmShouldDeepSeekRescue(geminiError, geminiFinishReason) {
     if (fin === "prohibited_content" || fin === "safety" || fin === "blocklist" || fin === "recitation" || fin === "max_tokens") return true;
     if (err.indexOf("prohibited_content") >= 0 || err.indexOf("safety") >= 0 || err.indexOf("chặn nội dung") >= 0 || err.indexOf("từ chối trả về") >= 0) return true;
     if (err.indexOf("nội dung rỗng") >= 0 || err.indexOf("candidates rỗng") >= 0 || err.indexOf("không trả về kết quả") >= 0 || err.indexOf("phản hồi rỗng") >= 0) return true;
-    if (err.indexOf("http 429") >= 0 || err.indexOf("hạn mức") >= 0 || err.indexOf("quota") >= 0 || err.indexOf("resource_exhausted") >= 0 || err.indexOf("http 401") >= 0 || err.indexOf("http 403") >= 0 || err.indexOf("http 404") >= 0 || err.indexOf("http 408") >= 0 || err.indexOf("http 500") >= 0 || err.indexOf("http 502") >= 0 || err.indexOf("http 503") >= 0 || err.indexOf("http 504") >= 0 || err.indexOf("quá tải") >= 0 || err.indexOf("overloaded") >= 0 || err.indexOf("unavailable") >= 0 || err.indexOf("high demand") >= 0 || err.indexOf("json không hợp lệ") >= 0 || err.indexOf("timeout") >= 0 || err.indexOf("timed out") >= 0 || err.indexOf("lỗi kết nối") >= 0 || err.indexOf("socket") >= 0 || err.indexOf("network") >= 0 || err.indexOf("connection") >= 0 || err.indexOf("không có gemini api key") >= 0) return true;
+    if (err.indexOf("http 429") >= 0 || err.indexOf("hạn mức") >= 0 || err.indexOf("quota") >= 0 || err.indexOf("resource_exhausted") >= 0 || err.indexOf("http 401") >= 0 || err.indexOf("http 403") >= 0 || err.indexOf("http 404") >= 0 || err.indexOf("http 408") >= 0 || err.indexOf("http 500") >= 0 || err.indexOf("http 502") >= 0 || err.indexOf("http 503") >= 0 || err.indexOf("http 504") >= 0 || err.indexOf("http 52") >= 0 || err.indexOf("524") >= 0 || err.indexOf("quá tải") >= 0 || err.indexOf("overloaded") >= 0 || err.indexOf("unavailable") >= 0 || err.indexOf("high demand") >= 0 || err.indexOf("json không hợp lệ") >= 0 || err.indexOf("timeout") >= 0 || err.indexOf("timed out") >= 0 || err.indexOf("lỗi kết nối") >= 0 || err.indexOf("socket") >= 0 || err.indexOf("network") >= 0 || err.indexOf("connection") >= 0 || err.indexOf("không có gemini api key") >= 0) return true;
     return false;
 }
 
@@ -1576,13 +1586,17 @@ function llmBuildKeyPlan(apiKeys, apiModel, bookId, state, now) {
 
 function llmParseRetryDelayMs(response, rawText, defaultMs) {
     try {
-        if (response && response.headers) {
-            var retryAfter = (typeof response.headers.get === "function") ? (response.headers.get("retry-after") || response.headers.get("Retry-After")) : (response.headers["retry-after"] || response.headers["Retry-After"]);
-            if (retryAfter) {
-                var secHeader = parseFloat(String(retryAfter));
-                if (!isNaN(secHeader) && secHeader > 0) {
-                    return Math.min(Math.max(Math.round(secHeader * 1000), 5000), 180000);
-                }
+        var retryAfter = "";
+        if (response && typeof response.header === "function") {
+            retryAfter = response.header("retry-after") || response.header("Retry-After") || "";
+        }
+        if (!retryAfter && response && response.headers) {
+            retryAfter = (typeof response.headers.get === "function") ? (response.headers.get("retry-after") || response.headers.get("Retry-After")) : (response.headers["retry-after"] || response.headers["Retry-After"]);
+        }
+        if (retryAfter) {
+            var secHeader = parseFloat(String(retryAfter));
+            if (!isNaN(secHeader) && secHeader > 0) {
+                return Math.min(Math.max(Math.round(secHeader * 1000), 5000), 180000);
             }
         }
     } catch (e) {}
@@ -1632,7 +1646,7 @@ function llmClassifyError(status, rawText, parsedData, now) {
         };
     }
 
-    if (status === 429 || combined.indexOf("resource_exhausted") >= 0 || combined.indexOf("quota") >= 0) {
+    if (status === 429 || combined.indexOf("resource_exhausted") >= 0 || (status === 403 && combined.indexOf("quota") >= 0)) {
         var isLimitZero =
             combined.indexOf("limit: 0") >= 0 ||
             combined.indexOf("\"quotavalue\":\"0\"") >= 0 ||
@@ -1689,7 +1703,7 @@ function llmClassifyError(status, rawText, parsedData, now) {
         };
     }
 
-    if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504) {
+    if (status === 408 || status === 500 || status === 502 || status === 503 || status === 504 || (status >= 520 && status <= 526)) {
         return {
             rotate: true,
             kind: "server",
@@ -1742,6 +1756,17 @@ function llmExtractGeminiOutput(data) {
     }
 
     var text = llmStripThinkTags(textChunks.join(""));
+    var isBlockingFinish = rawFinish === "SAFETY" || rawFinish === "PROHIBITED_CONTENT" ||
+        rawFinish === "BLOCKLIST" || rawFinish === "RECITATION" || rawFinish === "SPII";
+    if (isBlockingFinish) {
+        return {
+            text: "",
+            finishReason: normalizedFinish,
+            error: text
+                ? ("Gemini dừng giữa chừng do bộ lọc (" + rawFinish + ")")
+                : ("Gemini từ chối trả về bản dịch (" + rawFinish + ")")
+        };
+    }
     if (!text) {
         if (rawFinish && rawFinish !== "STOP" && rawFinish !== "MAX_TOKENS") {
             return {
@@ -1835,8 +1860,8 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
         }
         var plan = llmBuildKeyPlan(apiKeys, apiModel, bookId, state, loopNow);
 
-        // Nếu toàn bộ key của model hiện tại đang cooling và còn model dự phòng (hoặc tất cả key đều 401/403/RPD) -> bỏ qua ngay, không bắn lặp vào key chết
-        if (plan.allCooling && (mIdx < candidateModels.length - 1 || plan.allRpdOrAuth)) {
+        // Nếu toàn bộ key của model hiện tại đang cooling và còn model dự phòng (hoặc tất cả key đều 401/403/RPD, hoặc cooling > 5s) -> bỏ qua ngay, không bắn lặp vào key chết/đang cooldown
+        if (plan.allCooling && (mIdx < candidateModels.length - 1 || plan.allRpdOrAuth || plan.soonestWaitSec > 5)) {
             if (!soonestWaitSec || plan.soonestWaitSec < soonestWaitSec) soonestWaitSec = plan.soonestWaitSec;
             continue;
         }
@@ -1905,7 +1930,7 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                         Number(payloadObj.generationConfig.thinkingConfig.thinkingBudget) > 0)
                 )
             );
-            var capLimit = isLiteModel ? (isLiteThinking ? 34000 : 24000) : 42000;
+            var capLimit = isLiteModel ? (isLiteThinking ? 34000 : 24000) : (hasFallbackModel ? 32000 : 42000);
             var perAttemptCap = (hasFallbackModel || hasExternalRescue) ? Math.min(timeout || 40000, capLimit) : (timeout || 50000);
             var gemFetchOpts = {
                 method: "POST",
@@ -2009,12 +2034,15 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
                     if (totalAttempts > 0) totalAttempts--;
                     llmSaveState(state);
                 } else if (errInfo.kind === "rpm") {
+                    var wasCoolingBeforeReq = Number(bucket.coolUntil || 0) > reqTime;
                     if (bucket.rpmStreakAt && (respTime - Number(bucket.rpmStreakAt)) >= LLM_STREAK_TTL_MS) {
                         bucket.rpmStreak = 0;
                     }
-                    bucket.rpmStreak = Number(bucket.rpmStreak || 0) + 1;
-                    bucket.rpmStreakAt = respTime;
-                    if (bucket.rpmStreak >= 2) {
+                    if (!wasCoolingBeforeReq) {
+                        bucket.rpmStreak = Number(bucket.rpmStreak || 0) + 1;
+                        bucket.rpmStreakAt = respTime;
+                    }
+                    if (!wasCoolingBeforeReq && bucket.rpmStreak >= 2) {
                         bucket.coolUntil = llmNextPacificMidnightMs(respTime);
                         bucket.coolReason = "rpd";
                         bucket.rpmStreak = 0;
@@ -2171,10 +2199,10 @@ function llmRequest(apiKeys, requestSpec, timeout, deadlineMs) {
             state.stickyByBook[bookSlot] = item.fp;
             llmSaveState(state);
             llmFlushDailyUsageErrors(pendingErrCounts, respTime);
-            llmRecordDailyUsage(apiModel, true, respTime);
-            llmReportApiKeyStatus(apiKey, "ok", "");
-
             var parsed = llmExtractGeminiOutput(data);
+            llmRecordDailyUsage(apiModel, !parsed.error, respTime);
+            if (!parsed.error) llmReportApiKeyStatus(apiKey, "ok", "");
+
             return {
                 text: parsed.text,
                 finishReason: parsed.finishReason,
