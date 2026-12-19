@@ -25,6 +25,12 @@ function execute() {
             isNetworkRequired: true
         },
         {
+            id: "gemini-helium",
+            name: "Gemini Helium (Gemini 4 mới)",
+            description: "Kế nhiệm 4 Hydrogen; nhanh hơn, tiết kiệm token, hỗ trợ thinking MINIMAL và Free Tier",
+            isNetworkRequired: true
+        },
+        {
             id: "gemini-4-hydrogen",
             name: "Gemini 4 Hydrogen",
             description: "Model Gemini 4 đa năng có hỗ trợ Free Tier, văn phong & ngữ cảnh xuất sắc",

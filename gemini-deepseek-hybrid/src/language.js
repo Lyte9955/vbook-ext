@@ -1,7 +1,7 @@
 function execute() {
     return Response.success([
-        { id: "zh-CN" },
-        { id: "zh-TW" },
+        { id: "zh-CN", name: "Tiếng Trung (Giản thể)" },
+        { id: "zh-TW", name: "Tiếng Trung (Phồn thể)" },
         { id: "en" },
         { id: "vi" },
         { id: "ja" },

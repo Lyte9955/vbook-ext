@@ -355,6 +355,14 @@ function execute(text, from, to, source, model, style) {
         finalText = repairDuplicatedSyllableNames(finalText, text, qtDraftText, memoryContext.bookLocked);
     }
 
+    if (source === "chapterContent" && to === "vi") {
+        var qtRefForRepair = qtDraftText;
+        if (!qtRefForRepair && isChineseSource(text, from) && hasPotentialCorruptedViToken(finalText, text)) {
+            qtRefForRepair = translateWithQt(text, from, to, source);
+        }
+        finalText = repairCorruptedVietnameseTokens(finalText, text, qtRefForRepair, memoryContext);
+    }
+
     if (source === "chapterContent" && contextBridge) {
         finalText = stripLeadingContextEcho(finalText, contextBridge, qtDraftText);
     }
@@ -769,8 +777,9 @@ function buildSelectiveQtPolishInput(rawText, qtDraft) {
 function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
     if (!memoryContext) return "";
     var hasEntries = Boolean(memoryContext.entries && memoryContext.entries.length > 0);
+    var qtBookEntries = memoryContext.qtBookEntries || [];
     var qtBookTargets = memoryContext.qtBookTargets || [];
-    if (!hasEntries && qtBookTargets.length === 0) {
+    if (!hasEntries && qtBookEntries.length === 0 && qtBookTargets.length === 0) {
         return memoryContext.prompt || "";
     }
     var inputStr = String(modelInput || "");
@@ -789,12 +798,27 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
         lockedTargets.push(clean);
     }
 
+    function probeQtForm(rawSrc) {
+        if (!rawSrc || qtProbes >= 80 || typeof Qt === "undefined" || !Qt || typeof Qt.translate !== "function") return "";
+        qtProbes++;
+        var qtForm = "";
+        try {
+            var qr = Qt.translate(rawSrc, "vi", { convert_simplified: true, first_capitalize: false });
+            qtForm = qr && qr.translateText ? oneLine(qr.translateText) : "";
+            if (qtForm && inputLower.indexOf(qtForm.toLowerCase()) < 0) {
+                var qrCap = Qt.translate(rawSrc, "vi", { convert_simplified: true, person_name: true, first_capitalize: true });
+                var qtFormCap = qrCap && qrCap.translateText ? oneLine(qrCap.translateText) : "";
+                if (qtFormCap && inputLower.indexOf(qtFormCap.toLowerCase()) >= 0) qtForm = qtFormCap;
+            }
+        } catch (eQt) {}
+        return qtForm;
+    }
+
     var entries = memoryContext.entries || [];
     for (var i = 0; i < entries.length; i++) {
         var e = entries[i];
         if (e.rawSource) handledRawSrc[e.rawSource] = true;
         var rawInInput = e.rawSource && inputStr.indexOf(e.rawSource) >= 0;
-        var isName = (e.kind === "character" || e.kind === "place" || e.kind === "organization" || e.kind === "name");
         var exactMatch = inputStr.indexOf(e.target) >= 0;
         var ciMatch = inputLower.indexOf(e.target.toLowerCase()) >= 0;
 
@@ -808,18 +832,8 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
             line = "- " + actualInDraft + " => " + e.target + " [" + e.kind + "]";
         } else if (!rawInInput && (exactMatch || ciMatch) && e.note) {
             line = "- " + e.target + " [" + e.kind + "] — " + e.note;
-        } else if (!rawInInput && !ciMatch && qtProbes < 80 && typeof Qt !== "undefined" && Qt && typeof Qt.translate === "function") {
-            qtProbes++;
-            var qtForm = "";
-            try {
-                var qr = Qt.translate(e.rawSource, "vi", { convert_simplified: true, first_capitalize: false });
-                qtForm = qr && qr.translateText ? oneLine(qr.translateText) : "";
-                if (qtForm && inputLower.indexOf(qtForm.toLowerCase()) < 0) {
-                    var qrCap = Qt.translate(e.rawSource, "vi", { convert_simplified: true, person_name: true, first_capitalize: true });
-                    var qtFormCap = qrCap && qrCap.translateText ? oneLine(qrCap.translateText) : "";
-                    if (qtFormCap && inputLower.indexOf(qtFormCap.toLowerCase()) >= 0) qtForm = qtFormCap;
-                }
-            } catch (eQt) {}
+        } else if (!rawInInput && !ciMatch) {
+            var qtForm = probeQtForm(e.rawSource);
             if (qtForm && qtForm.toLowerCase() !== e.target.toLowerCase() && inputLower.indexOf(qtForm.toLowerCase()) >= 0) {
                 line = "- " + qtForm + " (gốc: " + e.rawSource + ") => " + e.target + " [" + e.kind + "]";
             } else {
@@ -835,6 +849,38 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
         if (chars + line.length > MAX_MEMORY_PROMPT_CHARS && lines.length > 0) break;
         lines.push(line);
         chars += line.length + 1;
+    }
+
+    for (var qei = 0; qei < qtBookEntries.length; qei++) {
+        var qe = qtBookEntries[qei];
+        if (!qe || !qe.src || !qe.tgt || handledRawSrc[qe.src]) continue;
+        handledRawSrc[qe.src] = true;
+        var qRawIn = inputStr.indexOf(qe.src) >= 0;
+        var qExact = inputStr.indexOf(qe.tgt) >= 0;
+        var qCi = inputLower.indexOf(qe.tgt.toLowerCase()) >= 0;
+        var qLine = "";
+        if (!qRawIn && qExact) {
+            pushLockedTarget(qe.tgt);
+            continue;
+        } else if (!qRawIn && qCi && !qExact) {
+            var qCiIdx = inputLower.indexOf(qe.tgt.toLowerCase());
+            var qActual = inputStr.substring(qCiIdx, qCiIdx + qe.tgt.length);
+            qLine = "- " + qActual + " => " + qe.tgt + " [" + (qe.kind || "name") + "]";
+        } else if (qRawIn) {
+            qLine = "- " + oneLine(qe.src) + " => " + qe.tgt + " [" + (qe.kind || "name") + "]";
+        } else {
+            var qForm = probeQtForm(qe.src);
+            if (qForm && qForm.toLowerCase() !== qe.tgt.toLowerCase() && inputLower.indexOf(qForm.toLowerCase()) >= 0) {
+                qLine = "- " + qForm + " (gốc: " + oneLine(qe.src) + ") => " + qe.tgt + " [" + (qe.kind || "name") + "]";
+            } else {
+                pushLockedTarget(qe.tgt);
+                continue;
+            }
+        }
+        if (qLine.length > MAX_MEMORY_LINE_CHARS) qLine = qLine.substring(0, MAX_MEMORY_LINE_CHARS - 3) + "...";
+        if (chars + qLine.length > MAX_MEMORY_PROMPT_CHARS && lines.length > 0) break;
+        lines.push(qLine);
+        chars += qLine.length + 1;
     }
 
     for (var qi = 0; qi < qtBookTargets.length; qi++) {
@@ -860,10 +906,17 @@ function buildQtPolishMemoryPrompt(memoryContext, modelInput) {
     }
 
     if (lockedTargets.length > 0) {
-        var lockLine = "- GIỮ NGUYÊN TÊN & THUẬT NGỮ CHUẨN ĐÃ CÓ TRONG BẢN QT (tuyệt đối không đổi sang từ khác): " +
-            lockedTargets.slice(0, 40).join(", ");
-        if (chars + lockLine.length <= MAX_MEMORY_PROMPT_CHARS + 600 || lines.length === 0) {
-            lines.push(lockLine);
+        var maxLocked = Math.min(60, lockedTargets.length);
+        var chunkSize = 20;
+        for (var lStart = 0; lStart < maxLocked; lStart += chunkSize) {
+            var slice = lockedTargets.slice(lStart, Math.min(maxLocked, lStart + chunkSize));
+            var lockLine = (lStart === 0
+                ? "- GIỮ NGUYÊN TÊN & THUẬT NGỮ CHUẨN ĐÃ CÓ TRONG BẢN QT (tuyệt đối không đổi chữ hay đổi dấu): "
+                : "- GIỮ NGUYÊN (tiếp): ") + slice.join(", ");
+            if (lStart === 0 || chars + lockLine.length <= MAX_MEMORY_PROMPT_CHARS + 900 || lines.length === 0) {
+                lines.push(lockLine);
+                chars += lockLine.length + 1;
+            }
         }
     }
 
@@ -882,6 +935,7 @@ function loadTranslationMemory(text, from, to, source) {
         included: {},
         bookLocked: {},
         qtBookTargets: [],
+        qtBookEntries: [],
         lines: [],
         entries: [],
         compactPairs: [],
@@ -1037,21 +1091,14 @@ function loadTranslationMemory(text, from, to, source) {
             if (b.rank !== a.rank) return b.rank - a.rank;
             return a.idx - b.idx;
         });
-        for (var mci = 0; mci < memCandidates.length; mci++) {
-            if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) break;
-            addStoredMemoryLine(context, memCandidates[mci].key, memCandidates[mci].val, text);
-        }
         if (healDbRecords.length > 0) {
             try { localDatabase.upsertAll(context.bookId, TRANSLATION_MEMORY_TABLE, healDbRecords); } catch (eHeal) {}
         }
     } catch (databaseError) {}
 
     // The book's QT names and VietPhrases are Chinese-to-Vietnamese dictionaries.
+    var qtCandidates = [];
     if (context.chinese && to === "vi") {
-        var qtTargetsSeen = {};
-        var rawFallbackLines = [];
-        var rawFallbackChars = 0;
-        var qtCandidates = [];
         var qtDicts = [
             { dict: qtNames, kind: "name", rank: 2 },
             { dict: qtVp, kind: "term", rank: 1 }
@@ -1077,12 +1124,44 @@ function loadTranslationMemory(text, from, to, source) {
             if (b.rank !== a.rank) return b.rank - a.rank;
             return a.idx - b.idx;
         });
+    }
+
+    // Ưu tiên tên riêng (rank=2) từ DB và từ điển QT trước các thuật ngữ phụ (rank=1) để tránh bị trôi tên riêng khi nhiều bộ nhớ.
+    if (typeof memCandidates !== "undefined" && memCandidates && memCandidates.length > 0) {
+        for (var mci2 = 0; mci2 < memCandidates.length; mci2++) {
+            if (memCandidates[mci2].rank < 2) continue;
+            if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) break;
+            addStoredMemoryLine(context, memCandidates[mci2].key, memCandidates[mci2].val, text);
+        }
+    }
+    if (!qtPolishOn && qtCandidates.length > 0) {
+        for (var qn2 = 0; qn2 < qtCandidates.length; qn2++) {
+            if (qtCandidates[qn2].rank < 2) continue;
+            if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) break;
+            addMemoryLine(context, qtCandidates[qn2].src, qtCandidates[qn2].tgt, qtCandidates[qn2].kind, "", qtCandidates[qn2].src);
+        }
+    }
+    if (typeof memCandidates !== "undefined" && memCandidates && memCandidates.length > 0) {
+        for (var mci1 = 0; mci1 < memCandidates.length; mci1++) {
+            if (memCandidates[mci1].rank >= 2) continue;
+            if (context.lines.length >= MAX_MEMORY_MATCHES || context.promptChars >= MAX_MEMORY_PROMPT_CHARS) break;
+            addStoredMemoryLine(context, memCandidates[mci1].key, memCandidates[mci1].val, text);
+        }
+    }
+
+    if (context.chinese && to === "vi") {
+        var qtTargetsSeen = {};
+        var rawFallbackLines = [];
+        var rawFallbackChars = 0;
         for (var qci = 0; qci < qtCandidates.length; qci++) {
             var qc = qtCandidates[qci];
             if (!containsChinese(qc.tgt)) {
-                if (context.qtBookTargets.length < 60 && !qtTargetsSeen[qc.tgt]) {
+                if (context.qtBookTargets.length < 80 && !qtTargetsSeen[qc.tgt]) {
                     qtTargetsSeen[qc.tgt] = true;
                     context.qtBookTargets.push(qc.tgt);
+                }
+                if (context.qtBookEntries.length < 80) {
+                    context.qtBookEntries.push({ src: qc.src, tgt: oneLine(qc.tgt), kind: qc.kind });
                 }
                 if (!context.included[qc.src]) {
                     context.compactPairs.push(oneLine(qc.src) + "=" + oneLine(qc.tgt));
@@ -1109,6 +1188,8 @@ function loadTranslationMemory(text, from, to, source) {
     if (context.lines.length > 0) {
         context.prompt = "Dùng chính xác bộ nhớ dịch riêng của truyện dưới đây; không đổi tên hoặc diễn giải lại các mục đã có:\n" +
             context.lines.join("\n");
+    }
+    if (context.compactPairs.length > 0) {
         context.compactPrompt = "BỘ NHỚ HIỆN CÓ (source=target):\n" + context.compactPairs.join("\n");
     }
 
@@ -1356,11 +1437,13 @@ function sanitizeTranslationOutput(text, original, to) {
             stash.push(match);
             return token;
         }
-        var hasTagsOrUrls = out.indexOf("<") >= 0 || out.indexOf("http") >= 0 || out.indexOf("www.") >= 0;
+        var hasTagsOrUrls = out.indexOf("<") >= 0 || out.indexOf("http") >= 0 || out.indexOf("www.") >= 0 || out.indexOf("@") >= 0 || out.indexOf("&") >= 0;
         if (hasTagsOrUrls) {
             out = out.replace(/<\/?[a-zA-Z][^>\r\n]*>/g, protectToken);
             out = out.replace(/https?:\/\/[^\s<>"'\)\]\u201D]+/gi, protectToken);
             out = out.replace(/\bwww\.[^\s<>"'\)\]\u201D]+/gi, protectToken);
+            out = out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, protectToken);
+            out = out.replace(/&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]{2,8});/g, protectToken);
         }
 
         out = out.replace(SAN_RE_CJK_PERIOD, ". $1");
@@ -1934,6 +2017,411 @@ function repairDuplicatedSyllableNames(text, original, qtDraft, bookLocked) {
 
         var dupRe = new RegExp("(^|[^" + SAN_LATIN_CHARS + "])" + escapeRegExpLiteral(dupName) + "(?=$|[^" + SAN_LATIN_CHARS + "])", "g");
         out = out.replace(dupRe, "$1" + cand.full);
+    }
+    return out;
+}
+
+var VI_DIACRITIC_TEST_RE = /[\u00C0-\u024F\u1E00-\u1EFF]/;
+var VI_UPPER_START_RE = new RegExp("^[" + SAN_UPPER_CHARS + "]");
+var VI_WORD_SPAN_RE = new RegExp("[" + SAN_LATIN_CHARS + "]+", "g");
+var VI_CORRUPT_TOKEN_RE = new RegExp("[" + SAN_LATIN_CHARS + "#@\\$%\\^&\\*_~\\|]+", "g");
+var VI_CORRUPT_SYM_TEST_RE = /[#@$%^&*_~|]/;
+var VI_CORRUPT_SYM_SPLIT_RE = /[#@$%^&*_~|]+/;
+var VI_LETTER_TEST_RE = new RegExp("[" + SAN_LATIN_CHARS + "]");
+var VI_VALID_CODA_RE = new RegExp("(?:[aeiouy\\u00C0-\\u024F\\u1E00-\\u1EFF]|ch|ng|nh|[cmnpt])$", "i");
+
+function foldVietnameseDiacritics(str) {
+    var s = String(str || "").toLowerCase();
+    s = s.replace(/[àáảãạăằắẳẵặâầấẩẫậ]/g, "a");
+    s = s.replace(/[èéẻẽẹêềếểễệ]/g, "e");
+    s = s.replace(/[ìíỉĩị]/g, "i");
+    s = s.replace(/[òóỏõọôồốổỗộơờớởỡợ]/g, "o");
+    s = s.replace(/[ùúủũụưừứửữự]/g, "u");
+    s = s.replace(/[ỳýỷỹỵ]/g, "y");
+    s = s.replace(/đ/g, "d");
+    return s;
+}
+
+function isProtectedSymbolToken(tok, origStr, origHasStar) {
+    if (!tok || !VI_CORRUPT_SYM_TEST_RE.test(tok) || !VI_LETTER_TEST_RE.test(tok)) return true;
+    if (origStr && origStr.indexOf(tok) >= 0) return true;
+    var first = tok.charAt(0);
+    if (first === "#" || first === "@" || first === "$" || first === "_" || first === "*" || first === "%" || first === "^" || first === "&" || first === "~" || first === "|") {
+        return true;
+    }
+    if (/^[A-Za-z]#$/.test(tok)) return true;
+    if (/^[A-Z]{1,3}&[A-Z]{1,3}$/.test(tok)) return true;
+    if (/^[A-Z][A-Z0-9_]+$/.test(tok)) return true;
+    if (tok.indexOf("*") >= 0 && origHasStar) return true;
+    return false;
+}
+
+function hasPotentialCorruptedViToken(text, original) {
+    var s = String(text || "");
+    if (!s || !VI_CORRUPT_SYM_TEST_RE.test(s)) return false;
+    var origStr = String(original || "");
+    var origHasStar = origStr.indexOf("*") >= 0;
+    var masked = s
+        .replace(/<\/?[a-zA-Z][^>\r\n]*>/g, " ")
+        .replace(/https?:\/\/[^\s<>"'\)\]\u201D]+/gi, " ")
+        .replace(/\bwww\.[^\s<>"'\)\]\u201D]+/gi, " ")
+        .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, " ")
+        .replace(/&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]{2,8});/g, " ");
+    var m;
+    VI_CORRUPT_TOKEN_RE.lastIndex = 0;
+    while ((m = VI_CORRUPT_TOKEN_RE.exec(masked)) !== null) {
+        if (!isProtectedSymbolToken(m[0], origStr, origHasStar)) return true;
+    }
+    return false;
+}
+
+function corruptedTokenMatchScore(tok, cand, allowSingleCharPrefix) {
+    if (!tok || !cand) return 0;
+    var parts = tok.split(VI_CORRUPT_SYM_SPLIT_RE);
+    if (parts.length !== 2) return 0;
+    var prefix = parts[0];
+    var suffix = parts[1];
+    if (!prefix) return 0;
+    var pLow = prefix.toLowerCase();
+    var sLow = suffix.toLowerCase();
+    var cLow = cand.toLowerCase();
+    if (suffix === "") {
+        var minPrefix = allowSingleCharPrefix ? 1 : 2;
+        if (pLow.length < minPrefix) return 0;
+        if (pLow === cLow && pLow.length >= 2) return 4;
+        if (cLow.indexOf(pLow) !== 0) return 0;
+        var maxExtra = allowSingleCharPrefix ? 3 : 2;
+        if (cLow.length <= pLow.length || cLow.length > pLow.length + maxExtra) return 0;
+        return cLow.length === tok.length ? 3 : 1;
+    }
+    if (pLow + sLow === cLow) return 4;
+    if (cLow.indexOf(pLow) === 0 &&
+        cLow.length >= pLow.length + sLow.length + 1 &&
+        cLow.length <= pLow.length + sLow.length + 2 &&
+        cLow.substring(cLow.length - sLow.length) === sLow) {
+        return cLow.length === tok.length ? 3 : 1;
+    }
+    return 0;
+}
+
+function matchCorruptedTokenCasing(tok, cand, preserveExact) {
+    if (!cand) return cand;
+    if (preserveExact) return cand;
+    var tokUpper = VI_UPPER_START_RE.test(tok);
+    var candUpper = VI_UPPER_START_RE.test(cand);
+    if (tokUpper && !candUpper) {
+        return cand.charAt(0).toUpperCase() + cand.substring(1);
+    }
+    if (!tokUpper && candUpper) {
+        return cand.toLowerCase();
+    }
+    return cand;
+}
+
+function pickUniqueCorruptedCandidate(tok, candidates, allowSingleCharPrefix) {
+    var bestScore = 0;
+    var bestMap = {};
+    var bestList = [];
+    for (var i = 0; i < candidates.length; i++) {
+        var cand = candidates[i];
+        var score = corruptedTokenMatchScore(tok, cand, allowSingleCharPrefix);
+        if (score <= 0) continue;
+        if (score > bestScore) {
+            bestScore = score;
+            bestMap = {};
+            bestList = [];
+        }
+        if (score === bestScore) {
+            var key = cand.toLowerCase();
+            if (!bestMap[key]) {
+                bestMap[key] = cand;
+                bestList.push(cand);
+            }
+        }
+    }
+    return bestList.length === 1 ? bestList[0] : "";
+}
+
+function repairCorruptedVietnameseTokens(text, original, qtDraft, memoryContext) {
+    var src = String(text || "");
+    if (!src) return src;
+    var origStr = String(original || "");
+    var origHasStar = origStr.indexOf("*") >= 0;
+    var qtStr = String(qtDraft || "");
+
+    // Bảo vệ tuyệt đối HTML, URL, email, HTML entity và dấu che từ ** rời rạc
+    var stash = [];
+    function protect(m) {
+        var token = "\uE002" + stash.length + "\uE003";
+        stash.push(m);
+        return token;
+    }
+    var out = src;
+    if (out.indexOf("<") >= 0 || out.indexOf("http") >= 0 || out.indexOf("www.") >= 0 || out.indexOf("@") >= 0 || out.indexOf("&") >= 0 || out.indexOf("**") >= 0) {
+        out = out.replace(/<\/?[a-zA-Z][^>\r\n]*>/g, protect);
+        out = out.replace(/https?:\/\/[^\s<>"'\)\]\u201D]+/gi, protect);
+        out = out.replace(/\bwww\.[^\s<>"'\)\]\u201D]+/gi, protect);
+        out = out.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, protect);
+        out = out.replace(/&(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z]{2,8});/g, protect);
+        out = out.replace(/\*{2,}/g, protect);
+    }
+
+    // Thu thập từ điển tham chiếu: locked (bookLocked/entries/qtBookTargets) & qtDraft
+    var lockedWordsMap = {};
+    var lockedWords = [];
+    var lockedNextByPrev = {};
+    var lockedPrevByNext = {};
+    var allLockedLower = {};
+    var activeProperTargets = [];
+    var activeProperSeen = {};
+
+    function indexPhrase(phrase, nextMap, prevMap, wordMap, wordList) {
+        var words = String(phrase || "").match(VI_WORD_SPAN_RE) || [];
+        for (var i = 0; i < words.length; i++) {
+            var w = words[i];
+            if (w && !wordMap[w]) {
+                wordMap[w] = true;
+                wordList.push(w);
+            }
+            if (i > 0) {
+                var pKey = words[i - 1].toLowerCase();
+                if (!nextMap[pKey]) nextMap[pKey] = [];
+                nextMap[pKey].push(w);
+            }
+            if (i + 1 < words.length) {
+                var nKey = words[i + 1].toLowerCase();
+                if (!prevMap[nKey]) prevMap[nKey] = [];
+                prevMap[nKey].push(w);
+            }
+        }
+    }
+
+    function registerLockedTerm(srcKey, tgtVal, isProperKind) {
+        var cleanTgt = String(tgtVal || "").replace(/\s+/g, " ").trim();
+        if (!cleanTgt || containsChinese(cleanTgt)) return;
+        allLockedLower[cleanTgt.toLowerCase()] = true;
+        indexPhrase(cleanTgt, lockedNextByPrev, lockedPrevByNext, lockedWordsMap, lockedWords);
+        if (srcKey && origStr && origStr.indexOf(srcKey) >= 0) {
+            var tWords = cleanTgt.split(" ");
+            if (tWords.length >= 2 && tWords.length <= 4 && cleanTgt.length >= 5 &&
+                (isProperKind || VI_UPPER_START_RE.test(cleanTgt)) && !activeProperSeen[cleanTgt]) {
+                activeProperSeen[cleanTgt] = true;
+                activeProperTargets.push(cleanTgt);
+            }
+        }
+    }
+
+    if (memoryContext) {
+        if (memoryContext.bookLocked) {
+            for (var bk in memoryContext.bookLocked) {
+                if (!Object.prototype.hasOwnProperty.call(memoryContext.bookLocked, bk)) continue;
+                registerLockedTerm(bk, memoryContext.bookLocked[bk], false);
+            }
+        }
+        var mEntries = memoryContext.entries || [];
+        for (var ei = 0; ei < mEntries.length; ei++) {
+            var ent = mEntries[ei];
+            if (!ent || !ent.target) continue;
+            var isProp = ent.kind === "name" || ent.kind === "character" || ent.kind === "place" || ent.kind === "organization";
+            registerLockedTerm(ent.rawSource || "", ent.target, isProp);
+        }
+        var qTargets = memoryContext.qtBookTargets || [];
+        for (var qti = 0; qti < qTargets.length; qti++) {
+            registerLockedTerm("", qTargets[qti], false);
+        }
+    }
+
+    // Bước 1: Sửa token bị dính ký tự lạ (#, @, $, %, ^, &, *, _, ~, |)
+    if (VI_CORRUPT_SYM_TEST_RE.test(out)) {
+        var qtWordsMap = {};
+        var qtWords = [];
+        var qtNextByPrev = {};
+        var qtPrevByNext = {};
+        if (qtStr) {
+            indexPhrase(qtStr, qtNextByPrev, qtPrevByNext, qtWordsMap, qtWords);
+        }
+
+        var chapterWordsLower = {};
+        var cleanMatches = out.match(VI_WORD_SPAN_RE) || [];
+        for (var cwi = 0; cwi < cleanMatches.length; cwi++) {
+            chapterWordsLower[cleanMatches[cwi].toLowerCase()] = true;
+        }
+
+        var tokenMatches = [];
+        var tm;
+        VI_CORRUPT_TOKEN_RE.lastIndex = 0;
+        while ((tm = VI_CORRUPT_TOKEN_RE.exec(out)) !== null) {
+            var tok = tm[0];
+            if (!isProtectedSymbolToken(tok, origStr, origHasStar)) {
+                tokenMatches.push({ tok: tok, start: tm.index, end: tm.index + tok.length });
+            }
+        }
+
+        if (tokenMatches.length > 0) {
+            var rebuilt = "";
+            var cursor = 0;
+            for (var ti = 0; ti < tokenMatches.length; ti++) {
+                var item = tokenMatches[ti];
+                var tk = item.tok;
+                var beforeStr = out.substring(Math.max(0, item.start - 24), item.start);
+                var afterStr = out.substring(item.end, Math.min(out.length, item.end + 24));
+                var prevM = beforeStr.match(new RegExp("([" + SAN_LATIN_CHARS + "]+)\\s+$"));
+                var nextM = afterStr.match(new RegExp("^\\s+([" + SAN_LATIN_CHARS + "]+)"));
+                var prevW = prevM ? prevM[1].toLowerCase() : "";
+                var nextW = nextM ? nextM[1].toLowerCase() : "";
+
+                var rep = "";
+                var preserveExact = false;
+
+                // 1a. Khớp cụm 2 từ trong từ điển khóa (độ tin cậy cao nhất: vd "Lâm Ng#" -> "Lâm Ngự")
+                if (prevW && lockedNextByPrev[prevW]) {
+                    rep = pickUniqueCorruptedCandidate(tk, lockedNextByPrev[prevW], true);
+                    if (rep) preserveExact = true;
+                }
+                if (!rep && nextW && lockedPrevByNext[nextW]) {
+                    rep = pickUniqueCorruptedCandidate(tk, lockedPrevByNext[nextW], true);
+                    if (rep) preserveExact = true;
+                }
+                // 1b. Khớp cụm 2 từ trong bản QT-draft
+                if (!rep && prevW && qtNextByPrev[prevW]) {
+                    rep = pickUniqueCorruptedCandidate(tk, qtNextByPrev[prevW], true);
+                }
+                if (!rep && nextW && qtPrevByNext[nextW]) {
+                    rep = pickUniqueCorruptedCandidate(tk, qtPrevByNext[nextW], true);
+                }
+                // 1c. Khớp đơn từ trong từ điển khóa
+                if (!rep && lockedWords.length > 0) {
+                    rep = pickUniqueCorruptedCandidate(tk, lockedWords, false);
+                    if (rep) preserveExact = VI_UPPER_START_RE.test(rep) && VI_UPPER_START_RE.test(tk);
+                }
+                // 1d. Khớp đơn từ trong bản QT-draft
+                if (!rep && qtWords.length > 0) {
+                    rep = pickUniqueCorruptedCandidate(tk, qtWords, false);
+                }
+                // 1e. Dự phòng an toàn cho ký tự lạ chen giữa từ tiếng Việt không mất chữ (vd: "Ng#ự" -> "Ngự", "hắ#n" -> "hắn")
+                if (!rep) {
+                    var parts = tk.split(VI_CORRUPT_SYM_SPLIT_RE);
+                    if (parts.length === 2 && parts[0] && parts[1]) {
+                        var isStarAscii = tk.indexOf("*") >= 0 && !VI_DIACRITIC_TEST_RE.test(tk);
+                        if (!isStarAscii) {
+                            var stripped = parts[0] + parts[1];
+                            var strippedLow = stripped.toLowerCase();
+                            if (chapterWordsLower[strippedLow] ||
+                                (VI_DIACRITIC_TEST_RE.test(tk) && stripped.length >= 2 && stripped.length <= 8 && VI_VALID_CODA_RE.test(stripped))) {
+                                rep = stripped;
+                                preserveExact = true;
+                            }
+                        }
+                    }
+                }
+
+                rebuilt += out.substring(cursor, item.start);
+                rebuilt += rep ? matchCorruptedTokenCasing(tk, rep, preserveExact) : tk;
+                cursor = item.end;
+            }
+            rebuilt += out.substring(cursor);
+            out = rebuilt;
+        }
+    }
+
+    // Bước 2: Khôi phục tên riêng đã khóa bị flash-lite viết lệch dấu thanh (vd: "Lâm Ngũ" -> "Lâm Ngự")
+    if (activeProperTargets.length > 0) {
+        var foldBuckets = {};
+        for (var ai = 0; ai < activeProperTargets.length; ai++) {
+            var tgt = activeProperTargets[ai];
+            var fKey = foldVietnameseDiacritics(tgt);
+            if (!foldBuckets[fKey]) foldBuckets[fKey] = [];
+            foldBuckets[fKey].push(tgt);
+        }
+        var uniqueFoldTarget = {};
+        var hasUniqueFold = false;
+        for (var fk in foldBuckets) {
+            if (!Object.prototype.hasOwnProperty.call(foldBuckets, fk)) continue;
+            if (foldBuckets[fk].length === 1) {
+                uniqueFoldTarget[fk] = foldBuckets[fk][0];
+                hasUniqueFold = true;
+            }
+        }
+        if (hasUniqueFold) {
+            var qtLower = qtStr.toLowerCase();
+            var spans = [];
+            var sm;
+            VI_WORD_SPAN_RE.lastIndex = 0;
+            while ((sm = VI_WORD_SPAN_RE.exec(out)) !== null) {
+                spans.push({
+                    text: sm[0],
+                    start: sm.index,
+                    end: sm.index + sm[0].length,
+                    fold: foldVietnameseDiacritics(sm[0])
+                });
+            }
+            if (spans.length >= 2) {
+                var outParts = [];
+                var pos = 0;
+                var si = 0;
+                while (si < spans.length) {
+                    var matchedLen = 0;
+                    var matchedTarget = "";
+                    for (var win = 4; win >= 2; win--) {
+                        if (si + win > spans.length) continue;
+                        var contiguous = true;
+                        for (var cj = 0; cj < win - 1; cj++) {
+                            if (out.substring(spans[si + cj].end, spans[si + cj + 1].start) !== " ") {
+                                contiguous = false;
+                                break;
+                            }
+                        }
+                        if (!contiguous) continue;
+                        var wFolds = [];
+                        for (var fj = 0; fj < win; fj++) wFolds.push(spans[si + fj].fold);
+                        var candidateTgt = uniqueFoldTarget[wFolds.join(" ")];
+                        if (!candidateTgt) continue;
+
+                        var winStart = spans[si].start;
+                        var winEnd = spans[si + win - 1].end;
+                        var winText = out.substring(winStart, winEnd);
+                        if (winText === candidateTgt) continue;
+                        if (allLockedLower[winText.toLowerCase()]) continue;
+                        if (qtLower && qtLower.indexOf(winText.toLowerCase()) >= 0) continue;
+
+                        var tgtFirstUpper = VI_UPPER_START_RE.test(candidateTgt);
+                        var winFirstUpper = VI_UPPER_START_RE.test(winText);
+                        if (tgtFirstUpper && !winFirstUpper) continue;
+
+                        var tgtParts = candidateTgt.split(" ");
+                        var exactWordHits = 0;
+                        var allUpper = true;
+                        for (var wj = 0; wj < win; wj++) {
+                            if (spans[si + wj].text.toLowerCase() === tgtParts[wj].toLowerCase()) exactWordHits++;
+                            if (!VI_UPPER_START_RE.test(spans[si + wj].text)) allUpper = false;
+                        }
+                        if (exactWordHits < 1 && !allUpper) continue;
+
+                        matchedLen = win;
+                        matchedTarget = candidateTgt;
+                        break;
+                    }
+                    if (matchedLen > 0) {
+                        outParts.push(out.substring(pos, spans[si].start));
+                        outParts.push(matchedTarget);
+                        pos = spans[si + matchedLen - 1].end;
+                        si += matchedLen;
+                    } else {
+                        si++;
+                    }
+                }
+                if (pos > 0) {
+                    outParts.push(out.substring(pos));
+                    out = outParts.join("");
+                }
+            }
+        }
+    }
+
+    if (stash.length > 0) {
+        out = out.replace(/\uE002(\d+)\uE003/g, function (_, idx) {
+            return stash[parseInt(idx, 10)] || "";
+        });
     }
     return out;
 }
@@ -2868,7 +3356,7 @@ function buildProsePolishExamples(compact) {
 
 function buildHardPronounLock(compact) {
     var base = "<hard_pronoun_lock>\n" +
-        "LUẬT TỐI THƯỢNG VỀ ĐẠI TỪ, DANH XƯNG & TỪ VỰNG (GHI ĐÈ MỌI CHỈ DẪN PHÍA TRÊN, KỂ CẢ STYLE, GLOSSARY VÀ STORY_STATE):\n" +
+        "LUẬT TỐI THƯỢNG VỀ ĐẠI TỪ, TỪ ĐIỂN & CHÍNH TẢ (VỀ ĐẠI TỪ: GHI ĐÈ MỌI CHỈ DẪN PHÍA TRÊN, KỂ CẢ STYLE, GLOSSARY VÀ STORY_STATE):\n" +
         "1. BẢNG ÁNH XẠ CỨNG 1-1 (ÁP DỤNG MỌI NGỮ CẢNH: đối thoại, tỏ tình, độc thoại nội tâm, suy nghĩ, gia đình, học đường, khung chat, thông báo hệ thống, lời tác giả):\n" +
         "   - 我 -> ta | 你 -> ngươi | 您 -> ngài\n" +
         "   - 我们/咱们 -> chúng ta | 你们 -> các ngươi | 您们 -> các ngài\n" +
@@ -2877,10 +3365,11 @@ function buildHardPronounLock(compact) {
         "2. TỪ CẤM TUYỆT ĐỐI (CẤM DÙNG LÀM ĐẠI TỪ NHÂN XƯNG):\n" +
         "   - Cấm ngôi 1 & 2: tôi, tớ, cậu, mình, bạn, anh/em/chị/con/cháu/chú/bác (làm đại từ), tao, mày, chúng tôi, chúng mình, tụi mình, bọn tôi, các bạn, bọn em.\n" +
         "   - Cấm ngôi 3: anh ấy, anh ta, cậu ấy, cậu ta, cô ấy, cô ta, chị ấy, chị ta, ông ấy, ông ta, bà ấy, bà ta, em ấy, em ta, anh chàng, cô nàng.\n" +
-        "3. DANH XƯNG, TỪ MƯỢN & LÓNG CHUẨN:\n" +
+        "3. DANH XƯNG, TỪ ĐIỂN & CHÍNH TẢ:\n" +
         "   - Giữ [Họ/Tên + hậu tố viết thường] (Lâm ca, Phùng lão sư, Trương đội, Vương tổng, Tô sư tỷ) và [tiền tố viết thường + Họ] (lão Vương, tiểu Trần).\n" +
         "   - Chuẩn học đường/xã hội: 学长=học trưởng, 学姐=học tỷ, 学弟=học đệ, 学妹=học muội, 小哥=tiểu ca, 大叔=đại thúc. CẤM bịa từ giả Hán Việt (học nữ, thủ cơ, điện thê).\n" +
         "   - Tên phương Tây/từ mượn dùng dạng phổ thông (Holmes, Cthulhu, sâm-panh, Tarot, sofa); lóng mạng dịch tự nhiên (副本=phó bản, 吃瓜=hóng chuyện, 背锅=gánh tội).\n" +
+        "   - Khóa từ điển & chính tả: Giữ chính xác 100% tên riêng, thuật ngữ trong bộ nhớ từ điển (glossary) và bản QT (cấm tự đổi chữ hay lệch dấu). CẤM chèn ký tự lạ (#, @, $, %, ^, &, _, ~, |) vào giữa chữ tiếng Việt hay làm vỡ dấu (vd: viết \"Ngự\", cấm \"Ng#\").\n" +
         "4. VÍ DỤ BẮT BUỘC (KHÔNG ĐƯỢC LỆCH):\n" +
         "   - Tỏ tình: “林御学长……我喜欢你！” -> “Lâm Ngự học trưởng... ta thích ngươi!” (SAI: “em thích anh!”)\n" +
         "   - Nội tâm: 我心里一惊，他不会发现我了吧？ -> Trong lòng ta giật thót, hắn sẽ không phát hiện ra ta chứ?\n" +

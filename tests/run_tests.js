@@ -2041,6 +2041,173 @@ test("59. v57: Lite Prompt Diet, frequency-prioritized glossary, leakCount=1 lin
     return "Lite Prompt Diet + freq glossary + leakCount=1 patch + '..' sanitizer OK";
 });
 
+test("60. v58: gemini-helium registration, normalization, thinkingLevel, temp omission, 42s cap & cascade", () => {
+    const ctxModel = loadSandbox({}, {});
+    ctxModel.load("model.js");
+    const modelsRes = ctxModel.execute();
+    assert.strictEqual(modelsRes.ok, true);
+    const heliumEntry = modelsRes.data.find((m) => m.id === "gemini-helium");
+    assert.ok(heliumEntry, "model.js must register gemini-helium");
+    assert.ok(heliumEntry.name && heliumEntry.description, "gemini-helium must have Vietnamese name and description");
+
+    const ctxBal = loadSandbox({ main_thinking_level: "balanced", free_tier_model_cascade: "true" }, {});
+    ctxBal.load("llm.js");
+    assert.strictEqual(ctxBal.llmNormalizeModel("gemini-helium"), "gemini-helium");
+    const bBal = ctxBal.llmBuildBody("gemini-helium", "sys", "txt", { temperature: 0.35 });
+    assert.strictEqual(bBal.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "balanced: helium uses MINIMAL");
+    assert.strictEqual(bBal.payload.generationConfig.temperature, undefined, "helium must omit temperature");
+    const bAux = ctxBal.llmBuildBody("gemini-helium", "sys", "txt", { isAux: true, temperature: 0.35 });
+    assert.strictEqual(bAux.payload.generationConfig.thinkingConfig.thinkingLevel, "MINIMAL", "isAux: helium uses MINIMAL");
+
+    const ctxAuto = loadSandbox({ main_thinking_level: "auto" }, {});
+    ctxAuto.load("llm.js");
+    assert.strictEqual(ctxAuto.llmBuildBody("gemini-helium", "s", "t", { temperature: 0.35 }).payload.generationConfig.thinkingConfig.thinkingLevel, "LOW");
+
+    const ctxMed = loadSandbox({ main_thinking_level: "medium" }, {});
+    ctxMed.load("llm.js");
+    const bMed = ctxMed.llmBuildBody("gemini-helium", "s", "t", { temperature: 0.35 });
+    assert.strictEqual(bMed.payload.generationConfig.thinkingConfig.thinkingLevel, "MEDIUM");
+    assert.strictEqual(bMed.payload.generationConfig.temperature, undefined);
+
+    // 42s heavy timeout cap + cascade to gemini-4-hydrogen on 504 overload
+    let now = 1700000000000;
+    const RealDate = Date;
+    function FakeDate(ms) { return new RealDate(ms === undefined ? now : ms); }
+    FakeDate.now = () => now;
+    const called = [];
+    const seenTimeouts = [];
+    const ctxCasc = loadSandbox(
+        { free_tier_model_cascade: "true", sequential_key_order: "true" },
+        {},
+        (url, opts) => {
+            const m = url.match(/\/models\/([^:]+):generateContent/)[1];
+            called.push(m);
+            seenTimeouts.push(opts.timeout);
+            if (m === "gemini-helium") {
+                now += 30000;
+                return { ok: false, status: 504, text: () => "" };
+            }
+            now += 3000;
+            return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) };
+        },
+        { Date: FakeDate }
+    );
+    ctxCasc.load("llm.js");
+    const keys = ["AIzaH_1", "AIzaH_2"];
+    const r1 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
+    const r2 = ctxCasc.llmRequest(keys, ctxCasc.llmBuildBody("gemini-helium", "s", "t", {}), 55000);
+    assert.strictEqual(r1.error, "");
+    assert.strictEqual(r2.error, "");
+    assert.strictEqual(seenTimeouts[0], 42000, "gemini-helium must get 42s heavy timeout cap");
+    assert.deepStrictEqual(called, ["gemini-helium", "gemini-3.5-flash-lite", "gemini-4-hydrogen"]);
+    return "gemini-helium registered, MINIMAL/LOW/MEDIUM thinking, 42s cap & cascade OK";
+});
+
+test("61. v58: zh-CN vs zh-TW explicit Simplified/Traditional labels & auto variant detection", () => {
+    const ctxLang = loadSandbox({}, {});
+    ctxLang.load("language.js");
+    const langRes = ctxLang.execute();
+    assert.strictEqual(langRes.ok, true);
+    const zhCN = langRes.data.find((x) => x.id === "zh-CN");
+    const zhTW = langRes.data.find((x) => x.id === "zh-TW");
+    assert.ok(zhCN && zhCN.name === "Tiếng Trung (Giản thể)", "zh-CN must have explicit Simplified label");
+    assert.ok(zhTW && zhTW.name === "Tiếng Trung (Phồn thể)", "zh-TW must have explicit Traditional label");
+
+    const ctxP = loadSandbox({}, {});
+    ctxP.load("prompts.js");
+    assert.strictEqual(ctxP.translationLanguageName("zh-CN"), "Tiếng Trung (Giản thể) [zh-CN]");
+    assert.strictEqual(ctxP.translationLanguageName("zh-TW"), "Tiếng Trung (Phồn thể) [zh-TW]");
+    assert.strictEqual(ctxP.translationLanguageName("zh-Hans"), "Tiếng Trung (Giản thể) [zh-Hans]");
+    assert.strictEqual(ctxP.translationLanguageName("zh-Hant"), "Tiếng Trung (Phồn thể) [zh-Hant]");
+    assert.strictEqual(ctxP.translationLanguageName("zh"), "Tiếng Trung (zh)");
+    assert.strictEqual(ctxP.translationLanguageName("en"), "tiếng Anh (en)");
+
+    assert.strictEqual(ctxP.translationDetectLanguage("林御学长，这间屋子里确实有点问题！"), "zh-CN");
+    assert.strictEqual(ctxP.translationDetectLanguage("林御學長，這間屋子裡確實有點問題！"), "zh-TW");
+    assert.strictEqual(ctxP.translationDetectLanguage("林御"), "zh");
+
+    // translationDefaultSystemPrompt() must remain intact for custom-prompt detection
+    const defPrompt = ctxP.translationDefaultSystemPrompt();
+    assert.ok(defPrompt.indexOf("Bạn là biên tập viên kiêm dịch giả văn học chuyên nghiệp.") === 0);
+    assert.ok(defPrompt.indexOf("{source_language}") >= 0);
+    return "zh-CN/zh-TW labels + variant detection + default prompt intact OK";
+});
+
+test("62. v58: 3.5-flash-lite dictionary noun lock, Ng# corrupted-word & diacritic repair + negative safety guards", () => {
+    // 1. QT-Polish dictionary lock & correction rules for qtNames
+    const ctxQt = loadSandbox(
+        { qt_polish_mode: "true", use_translation_memory: "true" },
+        {},
+        null,
+        {
+            localBook: {
+                getInfo: () => ({ id: "b_v58", lastReadChapterIndex: 1 }),
+                getNames: () => ({}),
+                getQtNames: () => ({ "林御": "Lâm Ngự", "神偷": "Thần Thâu" }),
+                getQtVietPhrases: () => ({})
+            },
+            Qt: {
+                translate: (src) => ({ translateText: src === "神偷" ? "Thần Túy" : "" })
+            }
+        }
+    );
+    ctxQt.load("translate.js");
+    const memQt = ctxQt.loadTranslationMemory("林御遇到了神偷。", "zh-CN", "vi", "chapterContent");
+    assert.ok(memQt.compactPrompt.indexOf("林御=Lâm Ngự") >= 0, "compactPrompt must populate from qtNames even if lines is empty");
+    const polishPrompt = ctxQt.buildQtPolishMemoryPrompt(memQt, "lâm ngự gặp Thần Túy ở hành lang.");
+    assert.ok(polishPrompt.indexOf("lâm ngự => Lâm Ngự") >= 0, "Must emit case-fix rule for qtNames");
+    assert.ok(polishPrompt.indexOf("Thần Túy (gốc: 神偷) => Thần Thâu") >= 0, "Must emit correction rule when QT disagrees with qtNames");
+
+    // 2. End-to-end 3.5-flash-lite corrupted token (Ng#, hắ#n, ngư$i) + diacritic-mangled locked name (Lâm Ngũ -> Lâm Ngự)
+    let capturedSys = "";
+    const ctxLite = loadSandbox(
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", use_translation_memory: "true", qt_polish_mode: "false" },
+        {},
+        (_url, opts) => {
+            capturedSys = JSON.parse(opts.body).systemInstruction.parts[0].text;
+            return {
+                ok: true,
+                status: 200,
+                text: () => JSON.stringify({
+                    candidates: [{
+                        finishReason: "STOP",
+                        content: {
+                            parts: [{
+                                text: "Lâm Ng# nhìn hắ#n rồi hỏi ngư$i: “Lâm Ngũ không sợ sao?”\nNg#ự khẽ cười."
+                            }]
+                        }
+                    }]
+                })
+            };
+        },
+        {
+            localBook: {
+                getInfo: () => ({ id: "b_v58_e2e", lastReadChapterIndex: 1 }),
+                getNames: () => ({ "林御": "Lâm Ngự" }),
+                getQtNames: () => ({}),
+                getQtVietPhrases: () => ({})
+            },
+            Qt: {
+                translate: () => ({ translateText: "Lâm Ngự nhìn hắn rồi hỏi ngươi: Lâm Ngự không sợ sao?" })
+            }
+        }
+    );
+    ctxLite.load("translate.js");
+    const resLite = ctxLite.execute("林御看着他问你：“林御不怕吗？”", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "vo-han-luu");
+    assert.strictEqual(resLite.ok, true);
+    assert.ok(resLite.data.indexOf("Lâm Ngự nhìn hắn rồi hỏi ngươi:") >= 0, "Must repair Lâm Ng#, hắ#n, ngư$i");
+    assert.ok(resLite.data.indexOf("“Lâm Ngự không sợ sao?”") >= 0, "Must repair diacritic-mangled Lâm Ngũ -> Lâm Ngự");
+    assert.ok(resLite.data.indexOf("Ngự khẽ cười.") >= 0, "Must repair mid-word Ng#ự -> Ngự");
+    assert.ok(capturedSys.lastIndexOf("<hard_pronoun_lock>") > capturedSys.lastIndexOf("<glossary>"), "<hard_pronoun_lock> must stay last");
+
+    // 3. Negative safety guards: URLs, HTML tags/entities, emails, **, s*x, #1, @user, C#, A&B, HP_MAX, brackets untouched
+    const safeSample = "Xem https://example.com/a#b?x=1&y=2 và www.test.vn/path_1 hoặc mail_box@test.com <span class=\"a_b\">&nbsp;&#39;</span>.\n" +
+        "【Thông báo #1】 [Hệ thống] dùng C#, A&B, HP_MAX, #tag, @admin, ** và s*x.";
+    const repairedSafe = ctxLite.repairCorruptedVietnameseTokens(safeSample, "原文含 * 与 #1", "", { bookLocked: { "林御": "Lâm Ngự" } });
+    assert.strictEqual(repairedSafe, safeSample, "Negative safety tokens must remain 100% untouched");
+    return "QT-Polish noun lock + Ng#/diacritic repair + negative safety guards OK";
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

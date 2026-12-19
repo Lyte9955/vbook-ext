@@ -268,7 +268,13 @@ function translationLegacyPrompt(styleRule) {
 // --- Language helpers shared by translate.js, analyze-memory.js and config.js ---
 
 var TRANSLATION_LANGUAGE_NAMES = {
-    "zh": "tiếng Trung", "zh-CN": "tiếng Trung giản thể", "zh-TW": "tiếng Trung phồn thể",
+    "zh": "Tiếng Trung",
+    "zh-CN": "Tiếng Trung (Giản thể)",
+    "zh-TW": "Tiếng Trung (Phồn thể)",
+    "zh-Hans": "Tiếng Trung (Giản thể)",
+    "zh-Hant": "Tiếng Trung (Phồn thể)",
+    "zh-SG": "Tiếng Trung (Giản thể)",
+    "zh-HK": "Tiếng Trung (Phồn thể)",
     "en": "tiếng Anh", "vi": "tiếng Việt", "ja": "tiếng Nhật", "ko": "tiếng Hàn",
     "hi": "tiếng Hindi", "ar": "tiếng Ả Rập", "ru": "tiếng Nga", "de": "tiếng Đức",
     "fr": "tiếng Pháp", "es": "tiếng Tây Ban Nha", "pt": "tiếng Bồ Đào Nha", "it": "tiếng Ý",
@@ -291,7 +297,9 @@ function translationLanguageName(code) {
     var value = String(code || "");
     if (!value || value === "auto") return "ngôn ngữ nguồn được tự động nhận diện";
     var name = TRANSLATION_LANGUAGE_NAMES[value];
-    return name ? name + " (" + value + ")" : value;
+    if (!name) return value;
+    if (name.indexOf("(") >= 0) return name + " [" + value + "]";
+    return name + " (" + value + ")";
 }
 
 // Script ranges used to tell what a text is written in. Han is listed after kana so
@@ -311,7 +319,7 @@ var TRANSLATION_SCRIPTS = {
 };
 
 var TRANSLATION_LANGUAGE_SCRIPTS = {
-    "zh": "han", "zh-CN": "han", "zh-TW": "han", "ja": "kana", "ko": "hangul",
+    "zh": "han", "zh-CN": "han", "zh-TW": "han", "zh-Hans": "han", "zh-Hant": "han", "zh-SG": "han", "zh-HK": "han", "ja": "kana", "ko": "hangul",
     "ru": "cyrillic", "uk": "cyrillic", "be": "cyrillic", "mk": "cyrillic", "sr": "cyrillic",
     "kk": "cyrillic", "mn": "cyrillic", "ar": "arabic", "fa": "arabic", "ur": "arabic",
     "he": "hebrew", "el": "greek", "th": "thai", "hi": "devanagari", "mr": "devanagari",
@@ -361,6 +369,20 @@ function translationLooksVietnamese(text) {
     return markCount >= letters * 0.03;
 }
 
+var TRANSLATION_ZH_SIMPLIFIED_RE = /[这为与个们说时会国对经头动过还进种没当实学长开问点现声听见从风门车书买卖东乐关兴写军决刚创剑办务劳势区华单历压双变号吗员响严图团场块报备夺奖妇妈宝导将层属岁岛师带帮广应张强归总态怀恶惊惨惯战戏护担择挡挥损换据击敌数断无显术机杀杂权条极构枪标样梦检楼欢气汉济测满灭灯灵灾炼热爱爷墙状犹独狱猎兽环产画异疯监盖盘众睁确离称积稳穷竞笔简类红约级纪纯纸细终结绕绘给绝统继续维综绿缓编缘紧网罗罚罢习圣闻联聪职胜脸脉脑脚临举舰节苏荣药获营厅补装观规视览觉触计认讨让议讯记讲许论设访证评识诉词译试诗诚话该详语误请诺读课谁调谈谋谓谢谨谱贝负财责败账货质贫购贯贵贸费贺贼资赌赏赐赔赖赚赛赞赠赢赶跃踪躯轨转轮软轰轻载较辅辆辈辉输边达迁迈运远违连迟适选递逻遗邻释铁银错钱镇镜闪闭闯间闷闹阁阅队阳阴阵阶际陆陈险随隐难电雾韩页顶项顺须顾顿预领频颗题颜额颤飘飞饭饮饰饱馆马驱驶驻驾骂验骑骗骤鱼鲜鸟鸡鸣鹰麦齐齿龙龟]/g;
+var TRANSLATION_ZH_TRADITIONAL_RE = /[這為與個們說時會國對經頭動過還進種沒當實學長開問點現聲聽見從風門車書買賣東樂關興寫軍決剛創劍辦務勞勢區華單歷壓雙變號嗎員響嚴圖團場塊報備奪獎婦媽寶導將層屬歲島師帶幫廣應張強歸總態懷惡驚慘慣戰戲護擔擇擋揮損換據擊敵數斷無顯術機殺雜權條極構槍標樣夢檢樓歡氣漢濟測滿滅燈靈災煉熱愛爺牆狀猶獨獄獵獸環產畫異瘋監蓋盤眾睜確離稱積穩窮競筆簡類紅約級紀純紙細終結繞繪給絕統繼續維綜綠緩編緣緊網羅罰罷習聖聞聯聰職勝臉脈腦腳臨舉艦節蘇榮藥獲營廳補裝觀規視覽覺觸計認討讓議訊記講許論設訪證評識訴詞譯試詩誠話該詳語誤請諾讀課誰調談謀謂謝謹譜貝負財責敗賬貨質貧購貫貴貿費賀賊資賭賞賜賠賴賺賽讚贈贏趕躍蹤軀軌轉輪軟轟輕載較輔輛輩輝輸邊達遷邁運遠違連遲適選遞邏遺鄰釋鐵銀錯錢鎮鏡閃閉闖間悶鬧閣閱隊陽陰陣階際陸陳險隨隱難電霧韓頁頂項順須顧頓預領頻顆題顏額顫飄飛飯飲飾飽館馬驅駛駐駕罵驗騎騙驟魚鮮鳥雞鳴鷹麥齊齒龍龜]/g;
+
+function translationDetectChineseVariant(text) {
+    var value = String(text || "");
+    var simpMatches = value.match(TRANSLATION_ZH_SIMPLIFIED_RE);
+    var tradMatches = value.match(TRANSLATION_ZH_TRADITIONAL_RE);
+    var simp = simpMatches ? simpMatches.length : 0;
+    var trad = tradMatches ? tradMatches.length : 0;
+    if (simp > trad && simp >= 1) return "zh-CN";
+    if (trad > simp && trad >= 1) return "zh-TW";
+    return "zh";
+}
+
 var TRANSLATION_SCRIPT_LANGUAGES = { han: "zh", kana: "ja", hangul: "ko", thai: "th" };
 
 // Language code for an auto-detected source when its script names one language
@@ -368,6 +390,7 @@ var TRANSLATION_SCRIPT_LANGUAGES = { han: "zh", kana: "ja", hangul: "ko", thai: 
 function translationDetectLanguage(text) {
     var script = translationDominantScript(text);
     if (script === "latin") return translationLooksVietnamese(text) ? "vi" : "";
+    if (script === "han") return translationDetectChineseVariant(text);
     return TRANSLATION_SCRIPT_LANGUAGES[script] || "";
 }
 

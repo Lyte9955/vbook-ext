@@ -3,7 +3,7 @@ var LLM_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 var LLM_DEFAULT_MODEL = "gemini-3.5-flash-lite";
 var LLM_ANALYSIS_MODEL = "gemini-3.5-flash-lite";
 var LLM_SUPPORTS_TEMPERATURE = true;
-var LLM_TEMPERATURE_NOTE = "; Gemini 3.x/4 khi bật suy luận sẽ tự tối ưu";
+var LLM_TEMPERATURE_NOTE = "; Gemini 3.x/4/Helium khi bật suy luận sẽ tự tối ưu";
 
 var DS_DEFAULT_ENDPOINT = "https://api.gitapihub.com/v1/chat/completions";
 var DS_DEFAULT_MODEL = "deepseek-flash";
@@ -95,6 +95,15 @@ var LLM_MODEL_INFO = {
         minIntervalMs: 13000,
         cascade: ["gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     },
+    "gemini-helium": {
+        apiModel: "gemini-helium",
+        thinkingMode: "level",
+        thinkingLevel: "LOW",
+        minThinkingLevel: "MINIMAL",
+        safeRpm: 4,
+        minIntervalMs: 13000,
+        cascade: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+    },
     "gemini-2.5-flash-lite": {
         apiModel: "gemini-2.5-flash-lite",
         thinkingMode: "budget",
@@ -130,13 +139,13 @@ function llmAddGeminiConfig(config) {
     };
     config[translationConfigKey("free_tier_model_cascade")] = {
         title: "1.3. Tự chuyển model Gemini Free Tier",
-        subtitle: "Hết RPD ở model hiện tại sẽ tự trượt sang model khác có hạn mức độc lập (4 Hydrogen → 3.8 Flash → 3.6 Flash → Flash-Lite)",
+        subtitle: "Hết RPD ở model hiện tại sẽ tự trượt sang model khác có hạn mức độc lập (Helium → 4 Hydrogen → 3.8 Flash → 3.6 Flash → Flash-Lite)",
         "default": "true",
         mode: "toggle"
     };
     config[translationConfigKey("main_thinking_level")] = {
         title: "1.3b. Mức suy luận (Thinking) cho dịch chính",
-        subtitle: "balanced (Mặc định): Hydrogen/3.8/3.6 dùng mức thấp nhất được hỗ trợ (LOW), Flash-Lite nâng lên LOW tăng độ mượt; auto: mặc định cũ; minimal/low/medium: ép mức chung (tự nâng nếu model không hỗ trợ MINIMAL). Lệnh phụ luôn giữ MINIMAL",
+        subtitle: "balanced (Mặc định): Helium dùng MINIMAL, Hydrogen/3.8/3.6 dùng LOW (mức thấp nhất được hỗ trợ), Flash-Lite nâng lên LOW tăng độ mượt; auto: mặc định cũ; minimal/low/medium: ép mức chung (tự nâng nếu model không hỗ trợ MINIMAL). Lệnh phụ luôn giữ MINIMAL",
         "default": "balanced",
         mode: "select",
         values: ["balanced", "auto", "minimal", "low", "medium"]
@@ -394,7 +403,7 @@ function llmCreatePayloadForModel(apiModel, presetInfo, isCustom, systemPrompt, 
             (thinkingCfg.thinkingBudget !== undefined && Number(thinkingCfg.thinkingBudget) > 0)
         )
     );
-    var omitTemp = /^gemini-(?:4|3\.[6-9])/i.test(String(apiModel || "")) ||
+    var omitTemp = /^gemini-(?:4|3\.[6-9]|helium)/i.test(String(apiModel || "")) ||
         (/^gemini-3\./i.test(String(apiModel || "")) && hasActiveThinking);
     if (!omitTemp && options.temperature !== undefined && !isNaN(options.temperature)) {
         generationConfig.temperature = options.temperature;
