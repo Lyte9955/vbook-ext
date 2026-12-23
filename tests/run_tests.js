@@ -2594,6 +2594,180 @@ tests.push({
     }
 });
 
+// Helper to create an in-memory localDatabase mock for relationship_graph tests
+function makeRelDb() {
+    const tables = {};
+    const getTbl = (b, t) => {
+        const k = b + "::" + t;
+        if (!tables[k]) tables[k] = {};
+        return tables[k];
+    };
+    return {
+        tables,
+        count: (b, t) => Object.keys(getTbl(b, t)).length,
+        list: (b, t, off, lim) => {
+            const tbl = getTbl(b, t);
+            return Object.keys(tbl).slice(off || 0, (off || 0) + (lim || 1000)).map((k) => ({ key: k, value: tbl[k] }));
+        },
+        get: (b, t, k) => {
+            const tbl = getTbl(b, t);
+            return k in tbl ? { key: k, value: tbl[k] } : null;
+        },
+        upsertAll: (b, t, rows) => {
+            const tbl = getTbl(b, t);
+            for (const r of rows) tbl[String(r.key)] = String(r.value);
+            return rows.length;
+        },
+        clear: (b, t) => { delete tables[b + "::" + t]; return true; }
+    };
+}
+
+// 70. v63: Timeline Guard (batch to ch.200, re-translate ch.100 without regressing ch.200 state/edges)
+tests.push({
+    name: "70. v63: Relationship Graph Timeline Guard (re-translating Ch. 100 protects Ch. 200)",
+    fn: () => {
+        const store = {};
+        const db = makeRelDb();
+        let capturedSys = "";
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaKeyOne00001", use_relationship_graph: "true", use_context_bridge: "true", free_tier_model_cascade: "false" },
+            store,
+            (url, opts) => {
+                const body = JSON.parse(opts.body);
+                capturedSys = body.systemInstruction && body.systemInstruction.parts ? body.systemInstruction.parts[0].text : "";
+                return {
+                    ok: true,
+                    status: 200,
+                    text: () => JSON.stringify({
+                        candidates: [{
+                            finishReason: "STOP",
+                            content: {
+                                parts: [{
+                                    text: "Đây là bản dịch tiếng Việt đủ dài cho chương cũ để kiểm chứng cơ chế bảo vệ mốc chương. ".repeat(6) +
+                                        "Lâm Ngự nhìn Lâm Kiến Quốc và Tứ Nguyệt khẽ gật đầu."
+                                }]
+                            }
+                        }]
+                    })
+                };
+            },
+            { localDatabase: db }
+        );
+        ctx.load("translate.js");
+
+        // Simulate state already at Ch. 200
+        ctx.llmSaveMaxChapter("book_test", 200);
+        store[ctx.LLM_STORY_STATE_PREFIX + "book_test"] = "[BỐI CẢNH] Đang ở phó bản chương 200.";
+        store[ctx.LLM_CONTEXT_BRIDGE_PREFIX + "book_test"] = "Đoạn cuối chương 200 cực kỳ quan trọng.";
+        ctx.llmMergeRelationshipItems("book_test", [
+            { from: "Lâm Kiến Quốc", to: "Lâm Ngự", fromSrc: "林建国", toSrc: "林御", fromGender: "nam", toGender: "nam", relation: "cha - con", address: "gọi \"cha\"" },
+            { from: "Tứ Nguyệt", to: "Lâm Ngự", fromSrc: "四月", toSrc: "林御", fromGender: "nữ", toGender: "nam", relation: "đồng minh sống chết", address: "ta - ngươi" }
+        ], 180, false);
+
+        assert.strictEqual(ctx.llmExtractChapterNumber("第100章 往事\n林御看着林建国。"), 100);
+        assert.strictEqual(ctx.llmIsReTranslatingOldChapter("book_test", 100), true);
+
+        // Re-translate Ch. 100 (old chapter < 200)
+        const ch100 = "第100章 往事\n林御看着林建国与四月，心中微微一动。".repeat(3);
+        const res = ctx.execute(ch100, "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+        assert.strictEqual(res.ok, true);
+
+        // Must preserve Ch. 200 story_state, context_bridge & maxChapterSeen
+        assert.strictEqual(store[ctx.LLM_STORY_STATE_PREFIX + "book_test"], "[BỐI CẢNH] Đang ở phó bản chương 200.");
+        assert.strictEqual(store[ctx.LLM_CONTEXT_BRIDGE_PREFIX + "book_test"], "Đoạn cuối chương 200 cực kỳ quan trọng.");
+        assert.strictEqual(ctx.llmLoadMaxChapter("book_test"), 200);
+
+        // Must NOT inject Ch. 200 story_state or future dynamic edge (firstCh=180 > 100), while keeping immutable cha-con
+        assert.ok(capturedSys.indexOf("<story_state>") < 0, "Old chapter re-translate must not inject Ch. 200 story_state");
+        assert.ok(capturedSys.indexOf("cha - con") >= 0, "Must keep immutable kinship relation");
+        assert.ok(capturedSys.indexOf("đồng minh sống chết") < 0, "Must hide future dynamic edge (firstCh=180 > 100)");
+
+        // Attempting to overwrite Ch. 180 dynamic edge from Ch. 100 must be ignored
+        ctx.llmMergeRelationshipItems("book_test", [
+            { from: "Tứ Nguyệt", to: "Lâm Ngự", relation: "người lạ", address: "" }
+        ], 100, true);
+        const gAfter = ctx.llmLoadRelationshipGraph("book_test");
+        assert.strictEqual(gAfter.edges["r:tứ nguyệt|lâm ngự"].rel, "đồng minh sống chết", "Old chapter must not regress newer edge");
+        return "Timeline Guard protects Ch. 200 state/edges while aiding Ch. 100 OK";
+    }
+});
+
+// 71. v63: Smart Quorum (hits >= 3) + Forward Dynamic Update + Poison Guard
+tests.push({
+    name: "71. v63: Smart Quorum self-healing, dynamic progression & Poison Guard",
+    fn: () => {
+        const store = {};
+        const db = makeRelDb();
+        const ctx = loadSandbox({ use_relationship_graph: "true" }, store, null, { localDatabase: db });
+        ctx.load("llm.js");
+
+        // Establish gender "nam" with hits = 3
+        ctx.llmMergeRelationshipItems("book_test", [{ name: "Lâm Ngự", src: "林御", gender: "nam" }], 1, false);
+        ctx.llmMergeRelationshipItems("book_test", [{ name: "Lâm Ngự", src: "林御", gender: "nam" }], 2, false);
+        ctx.llmMergeRelationshipItems("book_test", [{ name: "Lâm Ngự", src: "林御", gender: "nam" }], 3, false);
+
+        // 1 wrong guess must NOT flip hits=3 gender
+        ctx.llmMergeRelationshipItems("book_test", [{ name: "Lâm Ngự", src: "林御", gender: "nữ" }], 4, false);
+        assert.strictEqual(ctx.llmLoadRelationshipGraph("book_test").nodes["c:lâm ngự"].g, "nam", "1 wrong guess must not flip hits>=3");
+
+        // 2nd consecutive agreeing sync self-heals
+        ctx.llmMergeRelationshipItems("book_test", [{ name: "Lâm Ngự", src: "林御", gender: "nữ" }], 5, false);
+        assert.strictEqual(ctx.llmLoadRelationshipGraph("book_test").nodes["c:lâm ngự"].g, "nữ", "2 consecutive syncs must self-heal");
+
+        // Dynamic relation updates forward when curCh > lastCh
+        ctx.llmMergeRelationshipItems("book_test", [{ from: "Trần An", to: "Lâm Ngự", relation: "kẻ thù", address: "chị - em" }], 10, false);
+        let ed = ctx.llmLoadRelationshipGraph("book_test").edges["r:trần an|lâm ngự"];
+        assert.strictEqual(ed.addr, "", "Poison Guard must reject forbidden 'chị - em' address");
+        ctx.llmMergeRelationshipItems("book_test", [{ from: "Trần An", to: "Lâm Ngự", relation: "đồng minh", address: "gọi \"Lâm ca\"" }], 25, false);
+        ed = ctx.llmLoadRelationshipGraph("book_test").edges["r:trần an|lâm ngự"];
+        assert.strictEqual(ed.rel, "đồng minh", "Dynamic relation must progress forward");
+        assert.strictEqual(ed.addr, "gọi \"Lâm ca\"");
+        return "Smart Quorum + dynamic forward update + Poison Guard OK";
+    }
+});
+
+// 72. v63: <relationships> filtering/cap/ordering/strip, status-check display & reset-context retention
+tests.push({
+    name: "72. v63: <relationships> filtering, <=650 cap, strip, status-check & reset-context",
+    fn: () => {
+        const store = {};
+        const db = makeRelDb();
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaKeyOne00001", use_relationship_graph: "true", use_context_bridge: "true" },
+            store,
+            () => ({ ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "OK" }] } }] }) }),
+            { localDatabase: db }
+        );
+        ctx.load("translate.js");
+
+        ctx.llmMergeRelationshipItems("book_test", [
+            { from: "Lâm Ngự", to: "Tô Dao", fromSrc: "林御", toSrc: "苏瑶", fromGender: "nam", toGender: "nữ", relation: "sư đồ", address: "gọi \"sư phụ\"" },
+            { from: "Người Ngoài", to: "Khác Nữa", fromSrc: "路人甲", toSrc: "路人乙", fromGender: "nam", toGender: "nam", relation: "địch thủ", address: "" }
+        ], 5, false);
+        ctx.llmSaveMaxChapter("book_test", 12);
+
+        const prompt = ctx.llmBuildRelationshipPrompt("book_test", "林御与苏瑶说话。", "Lâm Ngự nói chuyện với Tô Dao.", 12, false);
+        assert.ok(prompt.indexOf("Lâm Ngự") >= 0 && prompt.indexOf("Tô Dao") >= 0);
+        assert.ok(prompt.indexOf("Người Ngoài") < 0, "Must only include characters present in chapter");
+        assert.ok(prompt.length <= 650, "<relationships> must stay <= 650 chars");
+
+        const stripped = ctx.sanitizeTranslationOutput("<relationships>\n- Lâm Ngự\n</relationships>\nNội dung sạch.", "原文", "vi");
+        assert.strictEqual(stripped, "Nội dung sạch.", "sanitizeTranslationOutput must strip <relationships>");
+
+        ctx.load("status-check.js");
+        const stRes = ctx.execute();
+        assert.strictEqual(stRes.ok, true);
+        assert.ok(stRes.data.indexOf("Sơ đồ quan hệ (BẬT): 4 nhân vật, 2 quan hệ (mốc ch.12)") >= 0, "status-check must display relationship graph stats");
+
+        ctx.load("reset-context.js");
+        const rsRes = ctx.execute();
+        assert.strictEqual(rsRes.ok, true);
+        assert.strictEqual(ctx.llmLoadMaxChapter("book_test"), 0, "reset-context must clear maxChapterSeen");
+        assert.strictEqual(ctx.llmLoadRelationshipGraph("book_test").total, 6, "reset-context must preserve relationship_graph");
+        return "<relationships> filter/cap/strip + status-check + reset-context OK";
+    }
+});
+
 let passed = 0;
 for (const t of tests) {
     try {

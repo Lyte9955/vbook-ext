@@ -79,6 +79,43 @@ function execute() {
                 translationWritesHan(languages.to),
                 languages.to
             );
+            if (typeof llmMergeRelationshipItems === "function" && Array.isArray(result.entities) && result.entities.length > 0) {
+                var relItems = [];
+                var srcToTarget = {};
+                for (var ri = 0; ri < result.entities.length; ri++) {
+                    var ent = result.entities[ri];
+                    if (ent && ent.source && ent.target) {
+                        srcToTarget[String(ent.source).trim()] = String(ent.target).trim();
+                    }
+                }
+                for (var rj = 0; rj < result.entities.length; rj++) {
+                    var eObj = result.entities[rj];
+                    if (!eObj || String(eObj.kind || "") !== "character" || !eObj.target) continue;
+                    var eSrc = String(eObj.source || "").trim();
+                    var eTgt = String(eObj.target).trim();
+                    relItems.push({ name: eTgt, src: eSrc, gender: eObj.gender || "", role: eObj.role || "" });
+                    if (Array.isArray(eObj.relationships)) {
+                        for (var rk = 0; rk < eObj.relationships.length; rk++) {
+                            var rObj = eObj.relationships[rk];
+                            if (!rObj || !rObj["with"] || !rObj.type) continue;
+                            var wSrc = String(rObj["with"]).trim();
+                            var wTgt = srcToTarget[wSrc] || (memory[wSrc] && memory[wSrc].target) || wSrc;
+                            relItems.push({
+                                from: eTgt,
+                                to: wTgt,
+                                fromSrc: eSrc,
+                                toSrc: wSrc,
+                                fromGender: eObj.gender || "",
+                                relation: String(rObj.type),
+                                address: String(rObj.addressTo || "")
+                            });
+                        }
+                    }
+                }
+                if (relItems.length > 0) {
+                    llmMergeRelationshipItems(String(info.id), relItems, chapter.position, false);
+                }
+            }
             analyzedBlocks++;
         }
         if (!chapterFailed) analyzedChapters++;

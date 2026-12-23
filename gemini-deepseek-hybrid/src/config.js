@@ -107,6 +107,13 @@ function execute() {
         mode: "database"
     };
 
+    config[translationConfigKey("use_relationship_graph")] = {
+        title: "4.3. Bộ nhớ Sơ đồ Quan hệ nhân vật",
+        subtitle: "Tự động lưu giới tính, vai vế & danh xưng nhân vật xuyên suốt truyện (không bị quên khi qua arc mới; chống ghi ngược khi dịch lại chương cũ). Đại từ vẫn khóa cứng theo <hard_pronoun_lock>",
+        "default": "true",
+        mode: "toggle"
+    };
+
     initializeTranslationPrompts();
 
     var bookInfo = null;

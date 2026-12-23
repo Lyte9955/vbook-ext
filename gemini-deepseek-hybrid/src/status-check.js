@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v62");
+        lines.push("Phiên bản extension: v63");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -146,6 +146,27 @@ function execute() {
                     var memCount = localDatabase.count(bid, "translation_memory");
                     lines.push("Bộ nhớ dịch (translation_memory): " + memCount + " mục" + (memCount > 2000 ? " (vượt 2000 — nên giữ gọn)" : ""));
                 } catch (eMc) {}
+                if (typeof llmLoadRelationshipGraph === "function") {
+                    var relGraph = llmLoadRelationshipGraph(bid);
+                    if (relGraph && relGraph.total > 0) {
+                        var relOn = llmReadBoolConfig("use_relationship_graph", true);
+                        var relInfo = "Sơ đồ quan hệ (" + (relOn ? "BẬT" : "TẮT") + "): " + relGraph.nodeCount + " nhân vật, " + relGraph.edgeCount + " quan hệ";
+                        var maxSeen = typeof llmLoadMaxChapter === "function" ? llmLoadMaxChapter(bid) : 0;
+                        if (maxSeen > 0) relInfo += " (mốc ch." + maxSeen + ")";
+                        lines.push(relInfo);
+                        var sampleEdges = [];
+                        for (var rek in relGraph.edges) {
+                            if (!relGraph.edges.hasOwnProperty(rek)) continue;
+                            var red = relGraph.edges[rek];
+                            if (red && red.a && red.b && red.rel) {
+                                sampleEdges.push(red.a + " -> " + red.b + " (" + red.rel + ")");
+                            }
+                        }
+                        if (sampleEdges.length > 0) {
+                            lines.push("- Quan hệ gần nhất: " + sampleEdges.slice(Math.max(0, sampleEdges.length - 5)).join(" | "));
+                        }
+                    }
+                }
             }
         } catch (eBook) {}
 

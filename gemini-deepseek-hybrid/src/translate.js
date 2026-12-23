@@ -146,13 +146,18 @@ function execute(text, from, to, source, model, style) {
     }
     var contextSuffix = "";
     var contextBridge = "";
+    var curCh = 0;
+    var isOldChapter = false;
+    var relPromptBlock = "";
     if (source === "chapterContent" && bookId) {
+        curCh = typeof llmExtractChapterNumber === "function" ? llmExtractChapterNumber(text) : 0;
+        isOldChapter = typeof llmIsReTranslatingOldChapter === "function" ? llmIsReTranslatingOldChapter(bookId, curCh) : false;
         var storyState = typeof llmLoadStoryState === "function" ? llmLoadStoryState(bookId) : "";
         contextBridge = typeof llmLoadContextBridge === "function" ? llmLoadContextBridge(bookId) : "";
-        if (storyState) {
+        if (!isOldChapter && storyState) {
             contextSuffix += "\n\n<story_state>\nTRẠNG THÁI MẠCH TRUYỆN & XƯNG HÔ HIỆN TẠI (chỉ dùng để bám ngữ cảnh, KHÔNG dịch lại; nếu tên riêng/thuật ngữ khác <glossary> bên dưới thì bắt buộc dùng theo <glossary>):\n" + storyState + "\n</story_state>";
         }
-        if (contextBridge) {
+        if (!isOldChapter && contextBridge) {
             var bridgeForPrompt = contextBridge;
             if (isLiteMainModel && bridgeForPrompt.length > 280) {
                 var sliceStart = bridgeForPrompt.length - 280;
@@ -168,6 +173,10 @@ function execute(text, from, to, source, model, style) {
         if (contextSuffix) systemInstruction += contextSuffix;
         if (effectiveMemoryPrompt) {
             systemInstruction += "\n\n<glossary>\n" + effectiveMemoryPrompt + "\n</glossary>";
+        }
+        if (!isStandaloneBookPrompt && to === "vi" && isChineseSource(text, from) && typeof llmBuildRelationshipPrompt === "function") {
+            relPromptBlock = llmBuildRelationshipPrompt(bookId, text, qtDraftText, curCh, isOldChapter);
+            if (relPromptBlock) systemInstruction += "\n\n" + relPromptBlock;
         }
     }
     var hardPronounTail = "";
@@ -379,9 +388,13 @@ function execute(text, from, to, source, model, style) {
         return Response.error(emptyOutErr);
     }
 
-    if (source === "chapterContent" && bookId && typeof llmSaveContextBridge === "function" &&
+    if (source === "chapterContent" && bookId && !isOldChapter && typeof llmSaveContextBridge === "function" &&
         String(finalText || "").trim().length >= 250 && !translationIsUntranslated(finalText, text, from, to)) {
         llmSaveContextBridge(bookId, finalText);
+    }
+    if (source === "chapterContent" && bookId && !isOldChapter && curCh > 0 && typeof llmSaveMaxChapter === "function" &&
+        String(finalText || "").trim().length >= 250 && !translationIsUntranslated(finalText, text, from, to)) {
+        llmSaveMaxChapter(bookId, curCh);
     }
 
     // Ngân sách thời gian tổng: nếu bước dịch chính đã mất >55s hoặc chương quá ngắn (<250 ký tự) thì bỏ qua bước phụ cuối chương
@@ -391,11 +404,11 @@ function execute(text, from, to, source, model, style) {
     var usedContextSync = false;
     var wantMemSync = Math.round(readNumber("deepseek_memory_interval", 4, 0, 100)) > 0;
     if (allowPostSteps && source === "chapterContent" && bookId && typeof llmDeepSeekSyncContextAndMemory === "function" &&
-        (readBoolean("use_context_bridge", true) || wantMemSync)) {
+        (readBoolean("use_context_bridge", true) || wantMemSync) && (!isOldChapter || wantMemSync)) {
         var sourceName = isChineseSource(text, from) ? translationLanguageName("zh") : translationLanguageName(from);
         var targetName = translationLanguageName(to);
         var syncBudgetMs = Math.max(8000, Math.min(25000, CHAPTER_HARD_BUDGET_MS - elapsedBeforePost));
-        var syncRes = llmDeepSeekSyncContextAndMemory(bookId, text, finalText, sourceName, targetName, memoryContext.compactPrompt || "", syncBudgetMs, apiKeys, model, chapterDeadlineMs);
+        var syncRes = llmDeepSeekSyncContextAndMemory(bookId, text, finalText, sourceName, targetName, memoryContext.compactPrompt || "", syncBudgetMs, apiKeys, model, chapterDeadlineMs, curCh, isOldChapter);
         if (syncRes && syncRes.memory && syncRes.memory.length > 0 && memoryContext.enabled) {
             persistTranslationMemory(memoryContext, text, syncRes.memory);
         }
@@ -1409,8 +1422,8 @@ function sanitizeTranslationOutput(text, original, to) {
         .replace(/<raw_chinese\b[^>]*>[\s\S]*?<\/raw_chinese\s*>/gi, "")
         .replace(/<raw_chinese\b[^>]*>[\s\S]*?(?=<qt_draft\b)/gi, "")
         .replace(/<raw_chinese\b[^>]*>[^\r\n]*/gi, "")
-        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|raw_chinese)\b[^>]*>/gi, "")
+        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|relationships)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|relationships|raw_chinese)\b[^>]*>/gi, "")
         .trim();
     if (!out) return "";
     // Bóc vỏ thẻ bọc ngoài (kể cả <qt_draft> nếu model bọc bản biên tập bên trong thay vì xóa mất nội dung)

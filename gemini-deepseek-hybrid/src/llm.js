@@ -16,6 +16,10 @@ var LLM_ERROR_LOG_KEY = "gemini_recent_errors_v1";
 var LLM_MAX_ERROR_LOG = 15;
 var LLM_CONTEXT_BRIDGE_PREFIX = "gemini_ctx_bridge_v1_";
 var LLM_STORY_STATE_PREFIX = "gemini_story_state_v1_";
+var LLM_MAX_CHAPTER_PREFIX = "gemini_max_ch_v1_";
+var LLM_RELATIONSHIP_TABLE = "relationship_graph";
+var LLM_MAX_REL_ROWS = 300;
+var LLM_MAX_REL_PROMPT_CHARS = 650;
 var LLM_DS_SYNC_COUNT_PREFIX = "gemini_ds_sync_cnt_v1_";
 var LLM_CTX_TICK_PREFIX = "gemini_ctx_tick_v1_";
 var LLM_QT_PENDING_PREFIX = "gemini_qt_pending_v1_";
@@ -839,8 +843,8 @@ function llmStripThinkTags(text) {
         .replace(/^\s*<(?:think|thought|reasoning)\b[^>]*>[\s\S]*$/i, "")
         .replace(/<raw_chinese\b[^>]*>[\s\S]*?<\/raw_chinese\s*>/gi, "")
         .replace(/<raw_chinese\b[^>]*>[^\r\n]*/gi, "")
-        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
-        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|raw_chinese|qt_draft)\b[^>]*>/gi, "")
+        .replace(/<(story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|relationships)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<\/?(?:think|thought|reasoning|story_state|previous_tail|glossary|source_task|pronoun_rules|hard_pronoun_lock|prose_examples|relationships|raw_chinese|qt_draft)\b[^>]*>/gi, "")
         .trim();
 }
 
@@ -1006,6 +1010,7 @@ function llmTouchBookStorage(bookId) {
                 var eid = String(evicted.id);
                 localStorage.removeItem(LLM_STORY_STATE_PREFIX + eid);
                 localStorage.removeItem(LLM_CONTEXT_BRIDGE_PREFIX + eid);
+                localStorage.removeItem(LLM_MAX_CHAPTER_PREFIX + eid);
                 localStorage.removeItem(LLM_DS_SYNC_COUNT_PREFIX + eid);
                 localStorage.removeItem(LLM_CTX_TICK_PREFIX + eid);
                 localStorage.removeItem(LLM_QT_PENDING_PREFIX + eid);
@@ -1017,7 +1022,413 @@ function llmTouchBookStorage(bookId) {
     } catch (e) {}
 }
 
-function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceName, targetName, memoryPrompt, syncTimeoutMs, apiKeys, primaryModel, deadlineMs) {
+// === Timeline Guard & Character Relationship Graph (v63) ===
+function llmExtractChapterNumber(text) {
+    var head = String(text || "").substring(0, 180);
+    var m = head.match(/第\s*([0-9]{1,6})\s*[章回节話话]/);
+    if (!m) m = head.match(/(?:chương|hồi)\s*([0-9]{1,6})\b/i);
+    if (m && m[1]) {
+        var n = parseInt(m[1], 10);
+        if (!isNaN(n) && n > 0) return n;
+    }
+    return 0;
+}
+
+function llmLoadMaxChapter(bookId) {
+    if (!bookId) return 0;
+    try {
+        var n = parseInt(String(localStorage.getItem(LLM_MAX_CHAPTER_PREFIX + String(bookId)) || "0"), 10);
+        return isNaN(n) || n < 0 ? 0 : n;
+    } catch (e) {
+        return 0;
+    }
+}
+
+function llmSaveMaxChapter(bookId, chNum) {
+    var n = parseInt(String(chNum || "0"), 10);
+    if (!bookId || isNaN(n) || n <= 0) return;
+    var curMax = llmLoadMaxChapter(bookId);
+    if (n > curMax) {
+        try {
+            localStorage.setItem(LLM_MAX_CHAPTER_PREFIX + String(bookId), String(n));
+            llmTouchBookStorage(bookId);
+        } catch (e) {}
+    }
+}
+
+function llmIsReTranslatingOldChapter(bookId, curCh) {
+    var c = parseInt(String(curCh || "0"), 10);
+    if (!bookId || isNaN(c) || c <= 0) return false;
+    var maxCh = llmLoadMaxChapter(bookId);
+    return maxCh > 0 && c < maxCh - 1;
+}
+
+function llmNormalizeGender(g) {
+    var s = String(g || "").toLowerCase().trim();
+    if (s === "nam" || s === "male" || s === "m" || s === "boy" || s === "man") return "nam";
+    if (s === "nữ" || s === "nu" || s === "female" || s === "f" || s === "girl" || s === "woman") return "nữ";
+    return "?";
+}
+
+function llmIsImmutableRelation(rel) {
+    var s = String(rel || "").toLowerCase();
+    if (!s) return false;
+    return /(?:cha|bố|phụ|mẹ|mẫu|con\s+(?:trai|gái|ruột)|cha\s*-?\s*con|mẹ\s*-?\s*con|bố\s*-?\s*con|anh\s+(?:trai|ruột)|em\s+(?:trai|gái|ruột)|chị\s+(?:gái|ruột)|ông|bà|cháu|vợ|chồng|phu\s+thê|huynh\s+muội|tỷ\s+đệ|phụ\s+tử|mẫu\s+tử|huyết\s+thống|gia\s+đình|ruột)/i.test(s);
+}
+
+function llmSanitizeRelationAddr(addr) {
+    var s = String(addr || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+    if (!s) return "";
+    // Remove forbidden Vietnamese kinship/modern pronouns so graph never poisons prompts
+    var banRe = /(?:^|[\s,;:.\-\/()“"'])(?:anh\s+ấy|anh\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|cậu\s+ấy|cậu\s+ta|chúng\s+tôi|chúng\s+mình|các\s+bạn|bọn\s+tôi|bọn\s+em|tôi|tớ|cậu|mình|bạn|tao|mày|chị\s*[\/\-]\s*em|anh\s*[\/\-]\s*em|chú\s*[\/\-]\s*cháu|bác\s*[\/\-]\s*cháu|bố\s*[\/\-]\s*con)(?=$|[\s,;:.\-\/()”"'])/i;
+    if (banRe.test(s)) return "";
+    var pairCheck = /(?:^|[\s,;:.\-\/()“"'])(?:chị|anh)(?=$|[\s,;:.\-\/()”"'])/i.test(s) &&
+        /(?:^|[\s,;:.\-\/()“"'])em(?=$|[\s,;:.\-\/()”"'])/i.test(s);
+    if (pairCheck) return "";
+    var chuChauCheck = /(?:^|[\s,;:.\-\/()“"'])(?:chú|bác)(?=$|[\s,;:.\-\/()”"'])/i.test(s) &&
+        /(?:^|[\s,;:.\-\/()“"'])cháu(?=$|[\s,;:.\-\/()”"'])/i.test(s);
+    if (chuChauCheck) return "";
+    return s.length > 60 ? s.substring(0, 60).trim() : s;
+}
+
+function llmLoadRelationshipGraph(bookId) {
+    var graph = { nodes: {}, edges: {}, nodeCount: 0, edgeCount: 0, total: 0 };
+    if (!bookId) return graph;
+    try {
+        if (typeof localDatabase === "undefined" || !localDatabase || typeof localDatabase.count !== "function") {
+            return graph;
+        }
+        var total = Number(localDatabase.count(String(bookId), LLM_RELATIONSHIP_TABLE)) || 0;
+        if (total <= 0) return graph;
+        var limit = Math.min(total, LLM_MAX_REL_ROWS);
+        var rows = localDatabase.list(String(bookId), LLM_RELATIONSHIP_TABLE, 0, limit);
+        if (!rows || !rows.length) return graph;
+        for (var i = 0; i < rows.length; i++) {
+            var row = rows[i];
+            if (!row || !row.key || !row.value) continue;
+            var k = String(row.key);
+            var parsed = null;
+            try { parsed = JSON.parse(String(row.value)); } catch (eP) {}
+            if (!parsed || typeof parsed !== "object") continue;
+            if (k.indexOf("c:") === 0 || parsed.t === "c") {
+                graph.nodes[k] = parsed;
+                graph.nodeCount++;
+            } else if (k.indexOf("r:") === 0 || parsed.t === "r") {
+                graph.edges[k] = parsed;
+                graph.edgeCount++;
+            }
+        }
+        graph.total = graph.nodeCount + graph.edgeCount;
+    } catch (e) {}
+    return graph;
+}
+
+function llmMergeRelationshipItems(bookId, items, curCh, isOldChapter) {
+    if (!bookId || !Array.isArray(items) || items.length === 0) return 0;
+    if (!llmReadBoolConfig("use_relationship_graph", true)) return 0;
+    if (typeof localDatabase === "undefined" || !localDatabase || typeof localDatabase.upsertAll !== "function") return 0;
+
+    var ch = parseInt(String(curCh || "0"), 10);
+    if (isNaN(ch) || ch < 0) ch = 0;
+    var graph = llmLoadRelationshipGraph(bookId);
+    var dirty = {};
+    var curTotal = graph.total;
+
+    function upsertNode(name, src, gender, role) {
+        var nm = String(name || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+        if (!nm || nm.length < 2 || nm.length > 40) return;
+        var key = "c:" + nm.toLowerCase();
+        var s = String(src || "").replace(/[\r\n\t]+/g, "").trim();
+        var g = llmNormalizeGender(gender);
+        var rl = String(role || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+        if (rl.length > 40) rl = rl.substring(0, 40).trim();
+
+        var existing = graph.nodes[key];
+        if (!existing) {
+            if (curTotal >= LLM_MAX_REL_ROWS) return;
+            existing = { t: "c", name: nm, src: s, g: g, role: rl, hits: 1, firstCh: ch, lastCh: ch, pendingG: "", pendingR: "" };
+            graph.nodes[key] = existing;
+            graph.nodeCount++;
+            curTotal++;
+            dirty[key] = existing;
+            return;
+        }
+        var changed = false;
+        if (!existing.src && s) { existing.src = s; changed = true; }
+        var isPastWrite = Boolean(isOldChapter && ch > 0 && Number(existing.lastCh || 0) > ch);
+        if (g !== "?") {
+            if (!existing.g || existing.g === "?") {
+                existing.g = g;
+                existing.hits = Number(existing.hits || 0) + 1;
+                existing.pendingG = "";
+                changed = true;
+            } else if (existing.g === g) {
+                existing.hits = Number(existing.hits || 0) + 1;
+                if (existing.pendingG) existing.pendingG = "";
+                changed = true;
+            } else if (!isPastWrite) {
+                var eHits = Number(existing.hits || 1);
+                if (eHits < 3 && ch >= Number(existing.lastCh || 0)) {
+                    existing.g = g;
+                    existing.hits = 2;
+                    existing.pendingG = "";
+                    changed = true;
+                } else if (eHits >= 3) {
+                    // Smart Quorum: require 2 consecutive syncs agreeing before self-healing
+                    if (existing.pendingG === g) {
+                        existing.g = g;
+                        existing.hits = 2;
+                        existing.pendingG = "";
+                        changed = true;
+                    } else {
+                        existing.pendingG = g;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (rl && !isPastWrite) {
+            if (!existing.role) {
+                existing.role = rl;
+                changed = true;
+            } else if (existing.role !== rl && Number(existing.hits || 1) < 3 && rl.length >= existing.role.length) {
+                existing.role = rl;
+                changed = true;
+            }
+        }
+        if (ch > Number(existing.lastCh || 0)) {
+            existing.lastCh = ch;
+            changed = true;
+        }
+        if (ch > 0 && (!existing.firstCh || ch < Number(existing.firstCh))) {
+            existing.firstCh = ch;
+            changed = true;
+        }
+        if (changed) dirty[key] = existing;
+    }
+
+    function upsertEdge(fromName, toName, rel, addr, immOpt) {
+        var a = String(fromName || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+        var b = String(toName || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+        var r = String(rel || "").replace(/[\r\n\t]+/g, " ").replace(/\s+/g, " ").trim();
+        if (!a || !b || !r || a.toLowerCase() === b.toLowerCase() || a.length > 40 || b.length > 40) return;
+        if (r.length > 40) r = r.substring(0, 40).trim();
+        var cleanAddr = llmSanitizeRelationAddr(addr);
+        var isImm = immOpt === true || llmIsImmutableRelation(r);
+        var key = "r:" + a.toLowerCase() + "|" + b.toLowerCase();
+        var existing = graph.edges[key];
+        if (!existing) {
+            if (curTotal >= LLM_MAX_REL_ROWS) return;
+            existing = { t: "r", a: a, b: b, rel: r, addr: cleanAddr, im: isImm, hits: 1, firstCh: ch, lastCh: ch, pendingRel: "" };
+            graph.edges[key] = existing;
+            graph.edgeCount++;
+            curTotal++;
+            dirty[key] = existing;
+            return;
+        }
+        var changed = false;
+        var isPastWrite = Boolean(isOldChapter && ch > 0 && Number(existing.lastCh || 0) > ch);
+        if (isPastWrite) {
+            // Safe-Merge only when re-translating older chapter
+            if (!existing.addr && cleanAddr) { existing.addr = cleanAddr; changed = true; }
+            if (ch > 0 && (!existing.firstCh || ch < Number(existing.firstCh))) { existing.firstCh = ch; changed = true; }
+            if (changed) dirty[key] = existing;
+            return;
+        }
+        if (existing.rel.toLowerCase() === r.toLowerCase()) {
+            existing.hits = Number(existing.hits || 0) + 1;
+            if (cleanAddr && !existing.addr) existing.addr = cleanAddr;
+            if (existing.pendingRel) existing.pendingRel = "";
+            if (isImm && !existing.im) existing.im = true;
+            changed = true;
+        } else {
+            var eHits = Number(existing.hits || 1);
+            var isForwardDynamic = !existing.im && ch > Number(existing.lastCh || 0);
+            if (isForwardDynamic) {
+                // Dynamic relation progression (e.g. kẻ thù -> đồng minh) in newer chapter
+                existing.rel = r;
+                if (cleanAddr) existing.addr = cleanAddr;
+                existing.im = isImm;
+                existing.hits = 1;
+                existing.pendingRel = "";
+                changed = true;
+            } else if (eHits < 3) {
+                existing.rel = r;
+                if (cleanAddr) existing.addr = cleanAddr;
+                existing.im = isImm;
+                existing.hits = 2;
+                existing.pendingRel = "";
+                changed = true;
+            } else if (existing.pendingRel && existing.pendingRel.toLowerCase() === r.toLowerCase()) {
+                // Smart Quorum: 2nd consecutive sync agreeing -> self-heal
+                existing.rel = r;
+                if (cleanAddr) existing.addr = cleanAddr;
+                existing.im = isImm;
+                existing.hits = 2;
+                existing.pendingRel = "";
+                changed = true;
+            } else {
+                existing.pendingRel = r;
+                changed = true;
+            }
+        }
+        if (ch > Number(existing.lastCh || 0)) {
+            existing.lastCh = ch;
+            changed = true;
+        }
+        if (ch > 0 && (!existing.firstCh || ch < Number(existing.firstCh))) {
+            existing.firstCh = ch;
+            changed = true;
+        }
+        if (changed) dirty[key] = existing;
+    }
+
+    for (var i = 0; i < items.length; i++) {
+        var it = items[i];
+        if (!it || typeof it !== "object") continue;
+        if (it.from && it.to) {
+            upsertNode(it.from, it.fromSrc || "", it.fromGender || "", it.fromRole || "");
+            upsertNode(it.to, it.toSrc || "", it.toGender || "", it.toRole || "");
+            if (it.relation) {
+                upsertEdge(it.from, it.to, it.relation, it.address || "", it.immutable === true);
+            }
+        } else if (it.name) {
+            upsertNode(it.name, it.src || "", it.gender || "", it.role || "");
+        }
+    }
+
+    var records = [];
+    for (var dk in dirty) {
+        if (dirty.hasOwnProperty(dk)) {
+            records.push({ key: dk, value: JSON.stringify(dirty[dk]) });
+        }
+    }
+    if (records.length === 0) return 0;
+    try {
+        localDatabase.upsertAll(String(bookId), LLM_RELATIONSHIP_TABLE, records);
+        return records.length;
+    } catch (e) {
+        return 0;
+    }
+}
+
+function llmBuildRelationshipPrompt(bookId, text, qtDraft, curCh, isOldChapter) {
+    if (!bookId || !llmReadBoolConfig("use_relationship_graph", true)) return "";
+    var graph = llmLoadRelationshipGraph(bookId);
+    if (graph.total === 0) return "";
+
+    var rawText = String(text || "");
+    var lowQt = String(qtDraft || "").toLowerCase();
+    var ch = parseInt(String(curCh || "0"), 10);
+    if (isNaN(ch) || ch < 0) ch = 0;
+
+    function countNodeInChapter(node) {
+        var c = 0;
+        if (node.src && rawText.indexOf(node.src) >= 0) {
+            var p1 = 0;
+            while (c < 20) {
+                var idx1 = rawText.indexOf(node.src, p1);
+                if (idx1 < 0) break;
+                c++;
+                p1 = idx1 + node.src.length;
+            }
+        }
+        var lowName = String(node.name || "").toLowerCase();
+        if (lowName && lowQt && lowQt.indexOf(lowName) >= 0) {
+            var p2 = 0;
+            while (c < 20) {
+                var idx2 = lowQt.indexOf(lowName, p2);
+                if (idx2 < 0) break;
+                c++;
+                p2 = idx2 + lowName.length;
+            }
+        }
+        return c;
+    }
+
+    var presentNodes = [];
+    var presentMap = {};
+    for (var nk in graph.nodes) {
+        if (!graph.nodes.hasOwnProperty(nk)) continue;
+        var nd = graph.nodes[nk];
+        if (!nd || !nd.name) continue;
+        var cnt = countNodeInChapter(nd);
+        if (cnt > 0) {
+            presentNodes.push({ node: nd, cnt: cnt, hits: Number(nd.hits || 0) });
+            presentMap[String(nd.name).toLowerCase()] = true;
+        }
+    }
+    presentNodes.sort(function (x, y) {
+        if (y.cnt !== x.cnt) return y.cnt - x.cnt;
+        return y.hits - x.hits;
+    });
+
+    var matchedEdges = [];
+    for (var ek in graph.edges) {
+        if (!graph.edges.hasOwnProperty(ek)) continue;
+        var ed = graph.edges[ek];
+        if (!ed || !ed.a || !ed.b || !ed.rel) continue;
+        // Timeline Guard on read: hide future dynamic edges when re-translating older chapter
+        if (isOldChapter && ch > 0 && !ed.im && Number(ed.firstCh || 0) > ch) continue;
+        var aLow = String(ed.a).toLowerCase();
+        var bLow = String(ed.b).toLowerCase();
+        var aHere = Boolean(presentMap[aLow] || (lowQt && lowQt.indexOf(aLow) >= 0));
+        var bHere = Boolean(presentMap[bLow] || (lowQt && lowQt.indexOf(bLow) >= 0));
+        if (aHere && bHere) {
+            matchedEdges.push({ edge: ed, both: 2, hits: Number(ed.hits || 0) });
+        } else if (ed.im && (aHere || bHere)) {
+            matchedEdges.push({ edge: ed, both: 1, hits: Number(ed.hits || 0) });
+        }
+    }
+    matchedEdges.sort(function (x, y) {
+        if (y.both !== x.both) return y.both - x.both;
+        return y.hits - x.hits;
+    });
+
+    if (presentNodes.length === 0 && matchedEdges.length === 0) return "";
+
+    var header = "<relationships>\nSƠ ĐỒ NHÂN VẬT & QUAN HỆ TRONG CHƯƠNG (giữ đúng giới tính/vai vế; đại từ vẫn khóa cứng theo <hard_pronoun_lock>):\n";
+    var footer = "\n</relationships>";
+    var budget = LLM_MAX_REL_PROMPT_CHARS - header.length - footer.length;
+    var parts = [];
+
+    if (presentNodes.length > 0) {
+        var nItems = [];
+        for (var pi = 0; pi < presentNodes.length && pi < 10; pi++) {
+            var pnd = presentNodes[pi].node;
+            var meta = [];
+            if (pnd.g && pnd.g !== "?") meta.push(pnd.g);
+            if (pnd.role) meta.push(pnd.role);
+            nItems.push(pnd.name + (meta.length > 0 ? (" (" + meta.join(", ") + ")") : ""));
+        }
+        var nLine = "- Nhân vật: " + nItems.join(", ");
+        if (nLine.length <= budget) {
+            parts.push(nLine);
+            budget -= nLine.length + 1;
+        }
+    }
+
+    if (matchedEdges.length > 0 && budget > 25) {
+        var eItems = [];
+        var used = 11; // "- Quan hệ: "
+        for (var ei = 0; ei < matchedEdges.length && ei < 12; ei++) {
+            var med = matchedEdges[ei].edge;
+            var itemStr = med.a + " -> " + med.b + ": " + med.rel + (med.addr ? (" (" + med.addr + ")") : "");
+            var addLen = itemStr.length + (eItems.length > 0 ? 3 : 0);
+            if (used + addLen > budget) break;
+            eItems.push(itemStr);
+            used += addLen;
+        }
+        if (eItems.length > 0) {
+            parts.push("- Quan hệ: " + eItems.join(" | "));
+        }
+    }
+
+    if (parts.length === 0) return "";
+    return header + parts.join("\n") + footer;
+}
+
+function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceName, targetName, memoryPrompt, syncTimeoutMs, apiKeys, primaryModel, deadlineMs, curCh, isOldChapter) {
     if (!bookId) {
         return { storyState: "", memory: [], mode: "off" };
     }
@@ -1055,11 +1466,15 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     var userText = "";
     var maxTokens;
 
+    var wantRelGraph = includeMemory && llmReadBoolConfig("use_relationship_graph", true);
     if (includeMemory) {
         instruction = "Bạn là bộ não điều phối ngữ cảnh cho hệ thống dịch truyện từ " + sourceName + " sang " + targetName + ". " +
-            "Dựa trên TRẠNG THÁI CŨ (nếu có), NGUYÊN VĂN và BẢN DỊCH chương vừa xong, hãy trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không Markdown) gồm 2 trường:\n" +
+            "Dựa trên TRẠNG THÁI CŨ (nếu có), NGUYÊN VĂN và BẢN DỊCH chương vừa xong, hãy trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không Markdown) gồm " + (wantRelGraph ? "3" : "2") + " trường:\n" +
             "1) \"story_state\" (chuỗi tiếng Việt súc tích tối đa 140 từ): gồm 2 phần rõ ràng: [BỐI CẢNH] bối cảnh/phó bản và tình tiết kết chương; [XƯNG HÔ] chỉ ghi danh xưng và cặp khóa cứng (CHỈ dùng ta - ngươi hoặc ta - ngài, vd: Lâm Ngự -> Phùng lão sư: gọi Phùng lão sư, ta - ngài). CẤM ghi tôi/tớ/cậu/bạn/anh-em/chú-cháu/con-mẹ vào story_state.\n" +
-            "2) \"memory\" (mảng tối đa 15 phần tử): chỉ gồm tên riêng, địa danh, tổ chức, đạo cụ hoặc thuật ngữ MỚI chưa có trong bộ nhớ; mỗi phần tử có {source, target, kind, note} với source là chuỗi chính xác trong nguyên văn, kind thuộc character|place|organization|term.";
+            "2) \"memory\" (mảng tối đa 15 phần tử): chỉ gồm tên riêng, địa danh, tổ chức, đạo cụ hoặc thuật ngữ MỚI chưa có trong bộ nhớ; mỗi phần tử có {source, target, kind, note} với source là chuỗi chính xác trong nguyên văn, kind thuộc character|place|organization|term." +
+            (wantRelGraph
+                ? "\n3) \"relations\" (mảng tối đa 8 phần tử): chỉ gồm nhân vật/quan hệ nổi bật rõ ràng trong chương; mỗi phần tử có {from, to, fromGender:\"nam|nữ|?\", toGender:\"nam|nữ|?\", fromSrc, toSrc, relation, address}. address chỉ ghi danh xưng (vd: gọi \"cha\", gọi \"sư phụ\", ta - ngươi); CẤM ghi tôi/tớ/cậu/bạn/chị-em/anh-em/chú-cháu/bố-con."
+                : "");
         if (memoryPrompt) instruction += "\n\nBỘ NHỚ HIỆN CÓ:\n" + memoryPrompt;
         if (prevState) userText += "TRẠNG THÁI NGỮ CẢNH CŨ:\n" + prevState + "\n\n";
         userText += "NGUYÊN VĂN:\n" + String(original || "").substring(0, 6000) +
@@ -1105,9 +1520,13 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
         if (!parsed) return { storyState: "", memory: [], mode: includeMemory ? "full" : "lite" };
         llmCommitSyncCounter(bookId, count);
         var nextState = parsed && typeof parsed.story_state === "string" ? parsed.story_state.trim() : "";
-        if (nextState) llmSaveStoryState(bookId, nextState);
+        if (nextState && !isOldChapter) llmSaveStoryState(bookId, nextState);
+        var rels = includeMemory && parsed && Array.isArray(parsed.relations) ? parsed.relations : [];
+        if (wantRelGraph && rels.length > 0) {
+            llmMergeRelationshipItems(bookId, rels, curCh || 0, Boolean(isOldChapter));
+        }
         var mem = includeMemory && parsed && Array.isArray(parsed.memory) ? parsed.memory : [];
-        return { storyState: nextState, memory: mem, mode: includeMemory ? "full" : "lite" };
+        return { storyState: isOldChapter ? "" : nextState, memory: mem, relations: rels, mode: includeMemory ? "full" : "lite" };
     } catch (e) {
         return { storyState: "", memory: [], mode: includeMemory ? "full" : "lite" };
     }
