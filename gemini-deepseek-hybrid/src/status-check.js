@@ -42,7 +42,7 @@ function execute() {
         }
 
         var lines = [];
-        lines.push("Phiên bản extension: v63");
+        lines.push("Phiên bản extension: v64");
         var aliveKeys = Math.max(0, gemKeys.length - deadAuth);
         var nextCursorPos = gemKeys.length > 0 ? ((state.cursor % gemKeys.length) + 1) : 0;
         lines.push("Gemini API keys: " + gemKeys.length + " key (sống: " + aliveKeys + ", lỗi 401/403: " + deadAuth + ")");
@@ -68,6 +68,7 @@ function execute() {
         lines.push("DeepSeek / Gitapihub: " + dsStatusText + " (" + dsKeys.length + " key" + dsModeNote + dsDeadNote + ")");
         lines.push("Chế độ QT-Polish (dịch thô QT -> AI làm mượt): " + (qtPolishOn ? "ĐANG BẬT" : "ĐANG TẮT"));
         lines.push("Mức suy luận dịch chính (1.3b): " + llmReadConfig("main_thinking_level", "balanced"));
+        lines.push("Phụ trợ thông minh (1.3c): " + (llmReadBoolConfig("use_smart_aux_models", true) ? "ĐANG BẬT (Helium/3.8/3.6/Hydrogen)" : "ĐANG TẮT (Flash-Lite)"));
 
         var hasCooling = false;
         for (var m in coolingByModel) {

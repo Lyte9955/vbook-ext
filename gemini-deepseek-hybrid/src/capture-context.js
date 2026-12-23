@@ -109,20 +109,20 @@ function execute() {
         engineUsed = "DeepSeek";
         res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true }, 45000);
         if ((res.error || !res.text) && gemKeys.length > 0) {
-            var fbModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys) : LLM_ANALYSIS_MODEL;
+            var fbModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys, "smart") : LLM_ANALYSIS_MODEL;
             engineUsed = "Gemini (" + fbModel + ", dự phòng)";
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
+                llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true, auxTier: "smart" }),
                 45000
             );
         }
     } else {
-        var capModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys) : LLM_ANALYSIS_MODEL;
+        var capModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, gemKeys, "smart") : LLM_ANALYSIS_MODEL;
         engineUsed = "Gemini (" + capModel + ")";
         res = llmRequest(
             gemKeys,
-            llmBuildBody(capModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
+            llmBuildBody(capModel, instruction, userText, { temperature: 0.1, maxTokens: 1024, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true, auxTier: "smart" }),
             45000
         );
     }

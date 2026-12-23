@@ -244,7 +244,7 @@ test("7. v38: Gemini updates story_state when 2.2=OFF; DeepSeek rescues PROHIBIT
     const r1 = ctx.execute(longChapter, "zh-CN", "vi", "chapterContent", "gemini-3.8-flash", "vo-han-luu");
     assert.strictEqual(r1.ok, true);
     assert.strictEqual(dsCalls, 0);
-    assert.deepStrictEqual(gemModels, ["gemini-3.8-flash", "gemini-3.5-flash-lite"]);
+    assert.deepStrictEqual(gemModels, ["gemini-3.8-flash", "gemini-helium"]);
     assert.ok(store.gemini_story_state_v1_book_test.includes("phòng thử nghiệm"));
 
     const r2 = ctx.execute("敏感测试", "zh-CN", "vi", "chapterContent", "gemini-3.8-flash", "vo-han-luu");
@@ -943,7 +943,7 @@ test("32. v48: Line-level pronoun patch fixes only leaked lines via 3.1-flash-li
         "10. Cánh cửa sắt từ từ mở ra."
     ].join("\n");
     const ctx = loadSandbox(
-        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false", use_smart_aux_models: "false" },
         {},
         (url, opts) => {
             const b = JSON.parse(opts.body);
@@ -1096,7 +1096,7 @@ test("37. v48: repairRemainingChinese threads deadlineMs and filters compact mem
 test("38. v49: stripOuterCodeFence preserves full chapter when mid-chapter status box uses ```...```", () => {
     const midBoxChapter = "Lâm Ngự bước vào đại sảnh.\n```\nHP: 100/100\nMP: 50/50\n```\nHắn nhìn quanh một vòng rồi mỉm cười.";
     const ctx = loadSandbox(
-        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false", use_smart_aux_models: "false" },
         {},
         () => ({ ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: midBoxChapter }] } }] }) })
     );
@@ -1334,7 +1334,7 @@ test("47. v50: Unclosed <raw_chinese> preserves tail & missing_tail truncation t
     const full10 = qtLines.join("\n");
     let calls = 0;
     const ctxTrunc = loadSandbox(
-        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false" },
+        { api_key_lines: "k1", enable_deepseek: "false", use_context_bridge: "false", deepseek_memory_interval: "0", free_tier_model_cascade: "false", use_smart_aux_models: "false" },
         {},
         () => {
             calls++;
@@ -2765,6 +2765,116 @@ tests.push({
         assert.strictEqual(ctx.llmLoadMaxChapter("book_test"), 0, "reset-context must clear maxChapterSeen");
         assert.strictEqual(ctx.llmLoadRelationshipGraph("book_test").total, 6, "reset-context must preserve relationship_graph");
         return "<relationships> filter/cap/strip + status-check + reset-context OK";
+    }
+});
+
+// 73. v64: Smart Aux Pool (1.3c) priority & failover + lite tier isolation + toggle OFF
+tests.push({
+    name: "73. v64: Smart Aux Pool (1.3c) priority, failover, lite isolation & toggle OFF",
+    fn: () => {
+        const store = {};
+        const keys = ["AIzaS_1", "AIzaS_2"];
+        const ctx = loadSandbox({ use_smart_aux_models: "true" }, store);
+        ctx.load("llm.js");
+
+        // 1. Default priority when translating with 3.5-flash-lite: helium first
+        assert.strictEqual(ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "smart"), "gemini-helium");
+        // Lite tier stays on 3.1-flash-lite even with 1.3c ON
+        assert.strictEqual(ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "lite"), "gemini-3.1-flash-lite");
+
+        // 2. When helium is overloaded, picks 3.8-flash
+        const now = Date.now();
+        const st = ctx.llmLoadState(now);
+        st.modelOverload = { "gemini-helium": { streak: 2, streakAt: now, until: now + 120000, reason: "503" } };
+        ctx.llmSaveState(st);
+        assert.strictEqual(ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "smart"), "gemini-3.8-flash");
+        assert.strictEqual(ctx.llmPickUpgradeRetryModel("gemini-3.5-flash-lite", keys), "gemini-3.8-flash");
+
+        // 3. When helium + 3.8 + 3.6 overloaded, picks 4-hydrogen
+        st.modelOverload["gemini-3.8-flash"] = { streak: 2, streakAt: now, until: now + 120000, reason: "503" };
+        st.modelOverload["gemini-3.6-flash"] = { streak: 2, streakAt: now, until: now + 120000, reason: "503" };
+        ctx.llmSaveState(st);
+        assert.strictEqual(ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "smart"), "gemini-4-hydrogen");
+
+        // 4. When all 4 heavy models overloaded, falls back to 3.1-flash-lite; upgrade retry returns ""
+        st.modelOverload["gemini-4-hydrogen"] = { streak: 2, streakAt: now, until: now + 120000, reason: "504" };
+        ctx.llmSaveState(st);
+        assert.strictEqual(ctx.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "smart"), "gemini-3.1-flash-lite");
+        assert.strictEqual(ctx.llmPickUpgradeRetryModel("gemini-3.5-flash-lite", keys), "");
+
+        // 5. When 1.3c is OFF, smart falls back to 3.1-flash-lite
+        const ctxOff = loadSandbox({ use_smart_aux_models: "false" }, {});
+        ctxOff.load("llm.js");
+        assert.strictEqual(ctxOff.llmPickAnalysisModel("gemini-3.5-flash-lite", keys, "smart"), "gemini-3.1-flash-lite");
+        assert.strictEqual(ctxOff.llmPickUpgradeRetryModel("gemini-3.5-flash-lite", keys), "");
+        return "Smart Aux Pool priority, failover, lite isolation & toggle OFF OK";
+    }
+});
+
+// 74. v64: End-to-end 3.5-flash-lite pronoun patch via Smart Aux (helium) + free retry upgrade + status-check 1.3c
+tests.push({
+    name: "74. v64: Flash-Lite Smart Aux pronoun patch, free heavy retry upgrade & status-check 1.3c",
+    fn: () => {
+        const store = {};
+        const called = [];
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaS_1\nAIzaS_2", use_smart_aux_models: "true", free_tier_model_cascade: "true" },
+            store,
+            (url, opts) => {
+                const m = url.match(/models\/([^:]+):/);
+                const modelId = m ? m[1] : "";
+                called.push(modelId);
+                const body = JSON.parse(opts.body);
+                const userTxt = body.contents[0].parts[0].text;
+                if (userTxt.indexOf('"items"') >= 0) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        text: () => JSON.stringify({
+                            candidates: [{ finishReason: "STOP", content: { parts: [{ text: '{"items":[{"id":"1","translation":"“Cha yên tâm, ta sẽ không khiến ngươi thất vọng.”"}]}' }] } }]
+                        })
+                    };
+                }
+                return {
+                    ok: true,
+                    status: 200,
+                    text: () => JSON.stringify({
+                        candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Dòng một.\n“Chị yên tâm, em sẽ không khiến chị thất vọng.”\nDòng ba." }] } }]
+                    })
+                };
+            }
+        );
+        ctx.load("translate.js");
+        const res = ctx.execute("第一行。\n“爸，我不会让你失望。”\n第三行。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+        assert.strictEqual(res.ok, true);
+        assert.strictEqual(called[0], "gemini-3.5-flash-lite", "Main translation uses 3.5-flash-lite");
+        assert.strictEqual(called[1], "gemini-helium", "Smart Aux pronoun patch upgrades to gemini-helium");
+        assert.strictEqual(JSON.parse(store.gemini_ft_state_v2).cursor, 1, "isAux Smart Aux must NOT mutate main cursor");
+
+        // Full retry upgrade on single-line >= 3 pronoun leak
+        const retryCalls = [];
+        const ctxRet = loadSandbox(
+            { api_key_lines: "AIzaS_1\nAIzaS_2", use_smart_aux_models: "true", free_tier_model_cascade: "true" },
+            {},
+            (url) => {
+                const m = url.match(/models\/([^:]+):/);
+                retryCalls.push(m ? m[1] : "");
+                if (retryCalls.length === 1) {
+                    return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Tôi thích cậu và anh ấy lắm luôn." }] } }] }) };
+                }
+                return { ok: true, status: 200, text: () => JSON.stringify({ candidates: [{ finishReason: "STOP", content: { parts: [{ text: "Ta thích ngươi và hắn." }] } }] }) };
+            }
+        );
+        ctxRet.load("translate.js");
+        const resRet = ctxRet.execute("我喜欢你和他。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+        assert.strictEqual(resRet.ok, true);
+        assert.deepStrictEqual(retryCalls, ["gemini-3.5-flash-lite", "gemini-helium"], "Hard-chapter full retry must upgrade to gemini-helium");
+
+        ctx.load("status-check.js");
+        const stRes = ctx.execute();
+        assert.strictEqual(stRes.ok, true);
+        assert.ok(stRes.data.indexOf("Phụ trợ thông minh (1.3c): ĐANG BẬT") >= 0);
+        return "Smart Aux patch + free heavy retry upgrade + status-check 1.3c OK";
     }
 });
 

@@ -154,6 +154,12 @@ function llmAddGeminiConfig(config) {
         mode: "select",
         values: ["balanced", "auto", "minimal", "low", "medium"]
     };
+    config[translationConfigKey("use_smart_aux_models")] = {
+        title: "1.3c. Dùng model xịn làm phụ trợ (Smart Aux Pool)",
+        subtitle: "BẬT (Mặc định): khi dịch chính bằng Flash-Lite, tự tận dụng bể miễn phí của Helium → 3.8 Flash → 3.6 Flash → 4 Hydrogen để học Sơ đồ Quan hệ, tên riêng, vá đại từ/Hán tự và cứu hộ miễn phí chương khó. TẮT: mọi lệnh phụ chạy bằng Flash-Lite",
+        "default": "true",
+        mode: "toggle"
+    };
     config[translationConfigKey("free_tier_eco_mode")] = {
         title: "1.4. Chế độ Tiết kiệm Free Tier (Eco Mode)",
         subtitle: "Giảm lượt gọi phụ: ưu tiên vá nhanh chữ Hán sót bằng QT offline (0 token) trước, chỉ gọi AI khi QT không dịch được",
@@ -477,8 +483,37 @@ function llmCountReadyKeysForModel(apiKeys, apiModel, state, now) {
     return ready;
 }
 
-function llmPickAnalysisModel(primaryModel, apiKeys) {
+var LLM_SMART_AUX_POOL = ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"];
+var LLM_UPGRADE_HEAVY_POOL = ["gemini-helium", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-4-hydrogen"];
+
+function llmPickAnalysisModel(primaryModel, apiKeys, auxTier) {
     var norm = llmNormalizeModel(primaryModel);
+    var tier = String(auxTier || "lite");
+    if (tier === "smart" && llmReadBoolConfig("use_smart_aux_models", true)) {
+        var smartCandidates = [];
+        var primaryIsHeavy = norm.indexOf("flash-lite") < 0;
+        for (var si = 0; si < LLM_SMART_AUX_POOL.length; si++) {
+            var sm = LLM_SMART_AUX_POOL[si];
+            if (primaryIsHeavy && sm === norm) continue;
+            smartCandidates.push(sm);
+        }
+        if (smartCandidates.length === 0) smartCandidates = LLM_SMART_AUX_POOL.slice(0);
+        if (Array.isArray(apiKeys) && apiKeys.length > 0) {
+            try {
+                var nowS = new Date().getTime();
+                var stS = llmLoadState(nowS);
+                for (var sc = 0; sc < smartCandidates.length; sc++) {
+                    var cm = smartCandidates[sc];
+                    var cmDead = stS.modelDead && Number(stS.modelDead[cm] || 0) > nowS;
+                    var cmOver = stS.modelOverload && stS.modelOverload[cm] && Number(stS.modelOverload[cm].until || 0) > nowS;
+                    var cmReady = llmCountReadyKeysForModel(apiKeys, cm, stS, nowS);
+                    if (!cmDead && !cmOver && cmReady > 0) return cm;
+                }
+            } catch (eS) {}
+        }
+        return smartCandidates[0];
+    }
+
     var preferred = (norm === "gemini-3.5-flash-lite") ? "gemini-3.1-flash-lite" : LLM_ANALYSIS_MODEL;
     var alt = (preferred === "gemini-3.1-flash-lite") ? "gemini-3.5-flash-lite" : "gemini-3.1-flash-lite";
     if (Array.isArray(apiKeys) && apiKeys.length > 0) {
@@ -497,6 +532,24 @@ function llmPickAnalysisModel(primaryModel, apiKeys) {
         } catch (e) {}
     }
     return preferred;
+}
+
+function llmPickUpgradeRetryModel(primaryModel, apiKeys) {
+    var norm = llmNormalizeModel(primaryModel);
+    if (norm.indexOf("flash-lite") < 0 || !llmReadBoolConfig("use_smart_aux_models", true)) return "";
+    if (!Array.isArray(apiKeys) || apiKeys.length === 0) return "";
+    try {
+        var now = new Date().getTime();
+        var st = llmLoadState(now);
+        for (var i = 0; i < LLM_UPGRADE_HEAVY_POOL.length; i++) {
+            var hm = LLM_UPGRADE_HEAVY_POOL[i];
+            var hDead = st.modelDead && Number(st.modelDead[hm] || 0) > now;
+            var hOver = st.modelOverload && st.modelOverload[hm] && Number(st.modelOverload[hm].until || 0) > now;
+            var hReady = llmCountReadyKeysForModel(apiKeys, hm, st, now);
+            if (!hDead && !hOver && hReady > 0) return hm;
+        }
+    } catch (e) {}
+    return "";
 }
 
 function llmSupportsThinkingDisable(endpoint, model) {
@@ -1495,22 +1548,23 @@ function llmDeepSeekSyncContextAndMemory(bookId, original, translated, sourceNam
     try {
         var res;
         var reqTimeout = includeMemory ? (syncTimeoutMs || 25000) : Math.min(syncTimeoutMs || 12000, 12000);
+        var syncAuxTier = includeMemory ? "smart" : "lite";
         if (useDs) {
             res = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, deadlineMs: deadlineMs }, reqTimeout);
             if ((res.error || !res.text) && gemKeys.length > 0) {
-                var fbModel = llmPickAnalysisModel(primaryModel, gemKeys);
+                var fbModel = llmPickAnalysisModel(primaryModel, gemKeys, syncAuxTier);
                 res = llmRequest(
                     gemKeys,
-                    llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
+                    llmBuildBody(fbModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true, auxTier: syncAuxTier }),
                     reqTimeout,
                     deadlineMs
                 );
             }
         } else {
-            var analysisModel = llmPickAnalysisModel(primaryModel, gemKeys);
+            var analysisModel = llmPickAnalysisModel(primaryModel, gemKeys, syncAuxTier);
             res = llmRequest(
                 gemKeys,
-                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: maxTokens, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true, auxTier: syncAuxTier }),
                 reqTimeout,
                 deadlineMs
             );
@@ -2227,6 +2281,13 @@ function llmGetCandidateModels(requestSpec) {
         }
     }
     if (requestSpec && requestSpec._options && requestSpec._options.isAux) {
+        if (requestSpec._options.auxTier === "smart" && llmReadBoolConfig("use_smart_aux_models", true)) {
+            var smartList = [primary];
+            for (var sp = 0; sp < LLM_SMART_AUX_POOL.length; sp++) {
+                if (smartList.indexOf(LLM_SMART_AUX_POOL[sp]) === -1) smartList.push(LLM_SMART_AUX_POOL[sp]);
+            }
+            return smartList;
+        }
         var liteModels = [];
         for (var j = 0; j < models.length; j++) {
             if (models[j].indexOf("flash-lite") >= 0) liteModels.push(models[j]);

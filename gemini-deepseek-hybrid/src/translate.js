@@ -234,7 +234,8 @@ function execute(text, from, to, source, model, style) {
             }
             var retryInput = isLineAlignedToc ? inputForModel : text;
             var retryTimeoutMs = Math.max(15000, Math.min(55000, CHAPTER_HARD_BUDGET_MS - elapsedBeforeRetry));
-            var retry = requestTranslation(apiKeys, model, retryInstruction, retryInput, temperature, maxOutputTokens, bookId, from, to, source, retryTimeoutMs, text, chapterDeadlineMs, false, qtDraftText);
+            var retryModel = (isLiteMainModel && typeof llmPickUpgradeRetryModel === "function") ? (llmPickUpgradeRetryModel(model, apiKeys) || model) : model;
+            var retry = requestTranslation(apiKeys, retryModel, retryInstruction, retryInput, temperature, maxOutputTokens, bookId, from, to, source, retryTimeoutMs, text, chapterDeadlineMs, false, qtDraftText);
             if (retry.error) {
                 if (!echoedQtDraft) {
                     if (typeof llmRecordError === "function") llmRecordError("RETRY", retry.error);
@@ -296,7 +297,8 @@ function execute(text, from, to, source, model, style) {
                     var pRetryInst = systemInstruction +
                         "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/chị/em/anh/em/chú/cháu/bác/cháu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
                         "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô (tuyệt đối KHÔNG tự đổi sang chị/em, anh/em, chú/cháu, bác/cháu).";
-                    var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true, qtDraftText);
+                    var pRetryModel = (isLiteMainModel && typeof llmPickUpgradeRetryModel === "function") ? (llmPickUpgradeRetryModel(model, apiKeys) || model) : model;
+                    var pRetry = requestTranslation(apiKeys, pRetryModel, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true, qtDraftText);
                     if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
                         var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
                         if (retryLeaks < leakCount) {
@@ -681,9 +683,12 @@ function requestTranslation(apiKeys, model, systemInstruction, text, temperature
         var truncNow = new Date().getTime();
         var truncRem = deadlineMs ? (Number(deadlineMs) - truncNow) : reqTimeout;
         if (truncRem >= 18000) {
+            var truncRetryModel = (String(model || "").indexOf("flash-lite") >= 0 && typeof llmPickUpgradeRetryModel === "function")
+                ? (llmPickUpgradeRetryModel(model, apiKeys) || model)
+                : model;
             var gemRetryTr = llmRequest(
                 apiKeys,
-                llmBuildBody(model, systemInstruction + antiTruncNote, text, {
+                llmBuildBody(truncRetryModel, systemInstruction + antiTruncNote, text, {
                     temperature: temperature,
                     maxTokens: maxOutputTokens,
                     bookId: bookId
@@ -2744,10 +2749,10 @@ function extractTranslationMemory(model, apiKeys, original, translated, from, to
         "\n\nBẢN DỊCH:\n" + String(translated || "").substring(0, 12000);
 
     try {
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : model;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys, "smart") : model;
         var response = llmRequest(
             apiKeys,
-            llmBuildBody(analysisModel, instruction, userText, { temperature: 0, maxTokens: 2048, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true }),
+            llmBuildBody(analysisModel, instruction, userText, { temperature: 0, maxTokens: 2048, json: true, bookId: bookId, thinkingLevel: "MINIMAL", isAux: true, auxTier: "smart" }),
             30000,
             deadlineMs
         );
@@ -2945,7 +2950,7 @@ function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, 
         var useDs = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
         var reqBodyItems = JSON.stringify({ items: items });
         var reqTimeout = repairTimeoutMs || 30000;
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys, "smart") : LLM_ANALYSIS_MODEL;
         if (useDs) {
             response = llmDeepSeekRequest(
                 instruction,
@@ -2962,7 +2967,8 @@ function translateChineseFragmentsOnce(model, apiKeys, items, to, memoryPrompt, 
                         json: true,
                         bookId: bookId,
                         thinkingLevel: "MINIMAL",
-                        isAux: true
+                        isAux: true,
+                        auxTier: "smart"
                     }),
                     reqTimeout,
                     deadlineMs
@@ -3323,7 +3329,7 @@ function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPromp
     try {
         var response = null;
         var useDsRetry = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && readBoolean("deepseek_context_engine", false);
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys, "smart") : LLM_ANALYSIS_MODEL;
         if (useDsRetry) {
             response = llmDeepSeekRequest(
                 instruction,
@@ -3341,7 +3347,8 @@ function repairRetryMarkerLines(model, apiKeys, draft, original, to, memoryPromp
                     json: true,
                     bookId: bookId,
                     thinkingLevel: "MINIMAL",
-                    isAux: true
+                    isAux: true,
+                    auxTier: "smart"
                 }),
                 timeoutMs || 25000,
                 deadlineMs
@@ -3403,7 +3410,7 @@ function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOu
 
     var fixedCount = 0;
     try {
-        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys) : LLM_ANALYSIS_MODEL;
+        var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(model, apiKeys, "smart") : LLM_ANALYSIS_MODEL;
         var response = llmRequest(
             apiKeys,
             llmBuildBody(analysisModel, instruction, JSON.stringify({ items: leakedItems }), {
@@ -3412,7 +3419,8 @@ function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOu
                 json: true,
                 bookId: bookId,
                 thinkingLevel: "MINIMAL",
-                isAux: true
+                isAux: true,
+                auxTier: "smart"
             }),
             timeoutMs || 25000,
             deadlineMs

@@ -258,20 +258,20 @@ function analysisRequest(apiKeys, chapter, text, blockIndex, blockCount, memoryC
 
     var result;
     var useDs = typeof llmHasDeepSeek === "function" && llmHasDeepSeek() && llmReadBoolConfig("deepseek_context_engine", false);
-    var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, apiKeys) : LLM_ANALYSIS_MODEL;
+    var analysisModel = typeof llmPickAnalysisModel === "function" ? llmPickAnalysisModel(LLM_ANALYSIS_MODEL, apiKeys, "smart") : LLM_ANALYSIS_MODEL;
     if (useDs) {
         result = llmDeepSeekRequest(instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true }, 65000);
         if ((result.error || !result.text) && apiKeys.length > 0) {
             result = llmRequest(
                 apiKeys,
-                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true }),
+                llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true, auxTier: "smart" }),
                 65000
             );
         }
     } else {
         result = llmRequest(
             apiKeys,
-            llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true }),
+            llmBuildBody(analysisModel, instruction, userText, { temperature: 0.1, maxTokens: 4096, json: true, bookId: bookId || "", thinkingLevel: "MINIMAL", isAux: true, auxTier: "smart" }),
             65000
         );
     }
