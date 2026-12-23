@@ -285,8 +285,8 @@ function execute(text, from, to, source, model, style) {
                     }
                 } else if (leakCount >= 3) {
                     var pRetryInst = systemInstruction +
-                        "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
-                        "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô.";
+                        "\n\nCẢNH BÁO QUAN TRỌNG: Bản dịch trước bị lọt " + leakCount + " đại từ tiếng Việt bị cấm (tôi/tớ/cậu/chị/em/anh/em/chú/cháu/bác/cháu/anh ấy/cô ấy/chúng tôi/các bạn...). " +
+                        "BẮT BUỘC dịch lại sạch 100% theo <hard_pronoun_lock>: 我=ta, 你=ngươi, 您=ngài, 他=hắn, 她=nàng/cô (tuyệt đối KHÔNG tự đổi sang chị/em, anh/em, chú/cháu, bác/cháu).";
                     var pRetry = requestTranslation(apiKeys, model, pRetryInst, inputForModel, temperature, maxOutputTokens, bookId, from, to, source, pTimeout, text, chapterDeadlineMs, true, qtDraftText);
                     if (!pRetry.error && pRetry.text && !translationIsUntranslated(pRetry.text, text, from, to)) {
                         var retryLeaks = countForbiddenVietnamesePronouns(pRetry.text);
@@ -3380,8 +3380,8 @@ function repairLeakedPronounLines(model, apiKeys, draft, to, memoryPrompt, maxOu
     }
     if (leakedItems.length === 0) return { text: draft, fixedCount: 0 };
 
-    var instruction = "Các dòng dưới đây bị lọt đại từ tiếng Việt bị cấm (tôi, tớ, cậu, anh ấy, cô ấy, chúng tôi, các bạn...). " +
-        "Hãy viết lại đúng trường text bằng tiếng Việt giữ nguyên nghĩa và mạch văn với before/after, nhưng thay sạch toàn bộ đại từ bị cấm theo <hard_pronoun_lock>. " +
+    var instruction = "Các dòng dưới đây bị lọt đại từ tiếng Việt bị cấm (tôi, tớ, cậu, chị/em, anh/em, chú/cháu, bác/cháu, anh ấy, cô ấy, chúng tôi, các bạn...). " +
+        "Hãy viết lại đúng trường text bằng tiếng Việt giữ nguyên nghĩa và mạch văn với before/after, nhưng thay sạch toàn bộ đại từ bị cấm theo <hard_pronoun_lock> (tuyệt đối giữ đúng vai vế, KHÔNG đổi sang chị/em hay anh/em). " +
         "Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không Markdown): " +
         '{"items":[{"id":"0","translation":"dòng đã sửa sạch đại từ"}]}.';
     var filteredMem = filterCompactMemoryByTargets(memoryPrompt, leakHaystack);
@@ -3477,7 +3477,7 @@ function buildHardPronounLock(compact) {
         "   - 他 -> hắn (hoặc y/gã/lão) | 她 -> nàng hoặc cô | 他们/她们 -> bọn họ | 自己 -> bản thân/chính mình | 人家 -> người ta\n" +
         "   (Chỉ giữ trẫm/thần/bổn cung/nô tỳ/thuộc hạ/mạt tướng/thiếp thân/bần đạo/lão phu/bổn tọa/tại hạ khi nguyên văn viết đúng chữ 朕/臣/本宫/奴婢/属下/末将/妾身/贫道/老夫/本座/在下; hễ là 我/你 bắt buộc dịch ta/ngươi.)\n" +
         "2. TỪ CẤM TUYỆT ĐỐI (CẤM DÙNG LÀM ĐẠI TỪ NHÂN XƯNG):\n" +
-        "   - Cấm ngôi 1 & 2: tôi, tớ, cậu, mình, bạn, anh/em/chị/con/cháu/chú/bác (làm đại từ), tao, mày, chúng tôi, chúng mình, tụi mình, bọn tôi, các bạn, bọn em.\n" +
+        "   - Cấm ngôi 1 & 2: tôi, tớ, cậu, mình, bạn, anh/em, chị/em, chú/cháu, bác/cháu, bố/con (tuyệt đối KHÔNG tự suy diễn vai vế Việt Nam thay cho 我/你, kể cả khi là cha con/anh em/chị em), tao, mày, chúng tôi, chúng mình, tụi mình, bọn tôi, các bạn, bọn em.\n" +
         "   - Cấm ngôi 3: anh ấy, anh ta, cậu ấy, cậu ta, cô ấy, cô ta, chị ấy, chị ta, ông ấy, ông ta, bà ấy, bà ta, em ấy, em ta, anh chàng, cô nàng.\n" +
         "3. DANH XƯNG, TỪ ĐIỂN & CHÍNH TẢ:\n" +
         "   - Giữ [Họ/Tên + hậu tố viết thường] (Lâm ca, Phùng lão sư, Trương đội, Vương tổng, Tô sư tỷ) và [tiền tố viết thường + Họ] (lão Vương, tiểu Trần).\n" +
@@ -3487,7 +3487,8 @@ function buildHardPronounLock(compact) {
         "4. VÍ DỤ BẮT BUỘC (KHÔNG ĐƯỢC LỆCH):\n" +
         "   - Tỏ tình: “林御学长……我喜欢你！” -> “Lâm Ngự học trưởng... ta thích ngươi!” (SAI: “em thích anh!”)\n" +
         "   - Nội tâm: 我心里一惊，他不会发现我了吧？ -> Trong lòng ta giật thót, hắn sẽ không phát hiện ra ta chứ?\n" +
-        "   - Hệ thống: 【提示：恭喜你获得道具】 -> 【Thông báo: Chúc mừng ngươi nhận được đạo cụ】 (SAI: “Chúc mừng bạn”)\n";
+        "   - Hệ thống: 【提示：恭喜你获得道具】 -> 【Thông báo: Chúc mừng ngươi nhận được đạo cụ】 (SAI: “Chúc mừng bạn”)\n" +
+        "   - Gia đình/vai vế: “爸，我不会让你失望的。” -> “Cha, ta sẽ không khiến ngươi thất vọng đâu.” (SAI: “Bố, con/em sẽ không khiến bố/chị thất vọng đâu.”)\n";
     if (!compact) {
         base += "   - Gia đình + số nhiều: “妈，我们明天回去，你也早点休息。” -> “Mẹ, ngày mai chúng ta về, ngươi cũng nghỉ sớm đi.”\n" +
             "   - Lời tác giả: 作者的话：我今天晚点更新，谢谢你们。 -> Lời tác giả: Hôm nay ta cập nhật muộn một chút, cảm ơn các ngươi.\n";
@@ -3498,7 +3499,7 @@ function buildHardPronounLock(compact) {
 function buildCompactPronounLock() {
     return "<hard_pronoun_lock>\n" +
         "BẮT BUỘC: 我=ta, 你=ngươi, 您=ngài, 我们/咱们=chúng ta, 你们=các ngươi, 他=hắn/y/gã/lão, 她=nàng/cô. " +
-        "CẤM dùng: tôi, tớ, cậu, mình, bạn, anh/em/chị/con/cháu/chú/tao/mày (làm đại từ), chúng tôi, các bạn, anh ấy/anh ta/cô ấy/cô ta/cậu ta/ông ấy. " +
+        "CẤM dùng: tôi, tớ, cậu, mình, bạn, anh/em, chị/em, chú/cháu, bác/cháu, bố/con, tao, mày (làm đại từ), chúng tôi, các bạn, anh ấy/anh ta/cô ấy/cô ta/cậu ta/ông ấy. " +
         "Danh xưng giữ [Họ/Tên + hậu tố viết thường] (học trưởng/học tỷ/học đệ/học muội, cấm học nữ).\n" +
         "</hard_pronoun_lock>";
 }
@@ -3527,7 +3528,28 @@ function countForbiddenVietnamesePronouns(text) {
     var cleaned = value.replace(benignRe, " ");
     var re = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:anh\s+ấy|anh\s+ta|cậu\s+ấy|cậu\s+ta|cô\s+ấy|cô\s+ta|chị\s+ấy|chị\s+ta|ông\s+ấy|ông\s+ta|bà\s+ấy|bà\s+ta|em\s+ấy|em\s+ta|chúng\s+tôi|chúng\s+tớ|chúng\s+mình|chúng\s+mày|tụi\s+mình|tụi\s+tôi|tụi\s+tớ|tụi\s+cậu|tụi\s+mày|tụi\s+tao|tụi\s+bây|bọn\s+tôi|bọn\s+tớ|bọn\s+mình|bọn\s+cậu|bọn\s+mày|bọn\s+tao|bọn\s+em|các\s+bạn|các\s+cậu|(?:chúc\s+mừng|cảnh\s+báo|nhắc\s+nhở)\s+bạn|bạn\s+(?:nhận\s+được|đã\s+nhận|đã\s+chết|đạt\s+được)|(?:anh|em)\s+(?:yêu|thích)\s+(?:em|anh)|tôi|tớ|cậu|tao|mày)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
     var matches = cleaned.match(re);
-    return matches ? matches.length : 0;
+    var total = matches ? matches.length : 0;
+
+    // Mask benign Vietnamese kinship compounds before checking 1st/2nd-person kinship pronoun leaks
+    var benignKinRe = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:anh\s+(?:hùng|tuấn|dũng|minh|linh|tài|hào|kiệt|vũ|quốc|ngữ|văn|kim|đào|túc|chị|em)|(?:tinh|đàn|sư|tiểu|đại|nhị|tam|lão|hai|ba|mấy|tình|nghĩa|huynh\s+đệ)\s+anh|chị\s+(?:gái|dâu|cả|hai|ba|em|họ|ruột)|(?:đàn|hai|ba|mấy|tình|cô)\s+chị|em\s+(?:gái|trai|bé|út|họ|ruột|nhỏ|thơ)|(?:đàn|trẻ|các|anh|chị|hai|ba|mấy|tình)\s+em|chú\s+(?:ý|trọng|thích|tâm|mục|giải|ngữ|thuật|văn|ấn|lực|nguyền|định|trì|tụng|dẫn|nhập|rể|bác|ruột)|(?:thần|nguyền|bùa|lời|ghi|tập|chăm|lưu|phù|cấm|tử|huyết|ma|linh|cổ|bí)\s+chú|bác\s+(?:bỏ|học|sĩ|ái|vật|cổ|văn|đại|uyên|lãm|tạp|trai|gái|ruột)|(?:uyên|quảng|cờ|đánh|chú|ông)\s+bác|cháu\s+(?:trai|gái|nội|ngoại|đích\s+tôn|chắt|nhỏ|bé)|(?:con|chắt|ông|bà|cô|chú|bác)\s+cháu|(?:một|chính|bản\s+thân|tự|giật|rùng|lắc|xoay|quay|nghiêng|nhún|vươn|uốn|người|thân|bóng|chết|xả|liều|quên|hết|toàn|cả|đầy|khắp)\s+mình|mình\s+(?:mẩy|trần|không|hạc)|bạn\s+(?:bè|hữu|đời|đọc|học|đồng\s+hành|thân|cũ|mới|trai|gái|tình|chí\s+cốt|đồng\s+niên)|(?:kết|làm|tình|người|đôi|bầu)\s+bạn)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    var kinCleaned = cleaned.replace(benignKinRe, " ").replace(benignKinRe, " ");
+    var kinRe = /(?:^|[“"‘'\n,;:!?\-\u2014\s])(?:(?:em|chị|anh|cháu|chú|bác)\s+ơi|(?:của|cho|với|bảo|nhờ|giúp|tin|hỏi|nghe|nhìn|đợi|chờ|theo|đưa|gửi|gọi)\s+(?:em|chị|anh|cháu))(?=$|[\s”"’')\]\u3011.,;:!?—\-])|(?:^|[“"‘'\n,;:!?\-\u2014]\s*)(?:em|chị|anh|cháu|chú|bác)\s+(?:là|không|chẳng|chưa|đã|đang|sẽ|cũng|vẫn|chỉ|muốn|cần|biết|thấy|nghĩ|nói|hỏi|nghe|đi|đến|tới|về|vào|ra|làm|giúp|xin|cảm\s+ơn|yên\s+tâm|đừng|hãy|cứ|có|phải|nên|được|bị|sợ|lo|tin|hiểu|nhớ|quên|xem|ngồi|đứng|chờ|đợi|theo|mang|đưa|cho|lấy|gửi|gọi|tìm|thử|bảo|kể|khuyên|nhất\s+định|thật\s+sự|quả\s+thật)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/gi;
+    var kinMatches = kinCleaned.match(kinRe);
+    if (kinMatches) total += kinMatches.length;
+
+    var kinLines = kinCleaned.split("\n");
+    var hasChi = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])chị(?=$|[\s”"’')\]\u3011.,;:!?—\-])/i;
+    var hasAnh = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])anh(?=$|[\s”"’')\]\u3011.,;:!?—\-])/i;
+    var hasEm = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])em(?=$|[\s”"’')\]\u3011.,;:!?—\-])/i;
+    var hasChuBac = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])(?:chú|bác)(?=$|[\s”"’')\]\u3011.,;:!?—\-])/i;
+    var hasChau = /(?:^|[\s“"‘'(\[\u3010,;:.!?—\-])cháu(?=$|[\s”"’')\]\u3011.,;:!?—\-])/i;
+    for (var kl = 0; kl < kinLines.length; kl++) {
+        var kLine = kinLines[kl];
+        if (!kLine) continue;
+        if (hasEm.test(kLine) && (hasChi.test(kLine) || hasAnh.test(kLine))) total++;
+        else if (hasChau.test(kLine) && hasChuBac.test(kLine)) total++;
+    }
+    return total;
 }
 
 function isUneditedQtEcho(output, qtDraft) {

@@ -2533,6 +2533,67 @@ tests.push({
     }
 });
 
+// 69. v62: Vietnamese kinship pronoun leaks (chị/em, anh/em, chú/cháu) on flash-lite huyen-huyen + benign compounds
+tests.push({
+    name: "69. v62: Kinship pronoun leak detection, benign compounds & flash-lite auto-patch",
+    fn: () => {
+        const store = {};
+        let mainSys = "";
+        const ctx = loadSandbox(
+            { api_key_lines: "AIzaKeyOne00001", free_tier_model_cascade: "false" },
+            store,
+            (url, opts) => {
+                const body = JSON.parse(opts.body);
+                const userTxt = body.contents[0].parts[0].text;
+                if (userTxt.indexOf('"items"') >= 0) {
+                    return {
+                        ok: true,
+                        status: 200,
+                        text: () => JSON.stringify({
+                            candidates: [{
+                                finishReason: "STOP",
+                                content: { parts: [{ text: '{"items":[{"id":"1","translation":"“Cha yên tâm, ta sẽ không khiến ngươi thất vọng đâu.”"}]}' }] }
+                            }]
+                        })
+                    };
+                }
+                mainSys = body.systemInstruction && body.systemInstruction.parts ? body.systemInstruction.parts[0].text : "";
+                return {
+                    ok: true,
+                    status: 200,
+                    text: () => JSON.stringify({
+                        candidates: [{
+                            finishReason: "STOP",
+                            content: { parts: [{ text: "Hắn khẽ cúi đầu.\n“Chị yên tâm, em sẽ không khiến chị thất vọng đâu.”\nLâm Ngự bước đi." }] }
+                        }]
+                    })
+                };
+            }
+        );
+        ctx.load("translate.js");
+
+        // 1. Detect kinship pronoun leaks
+        assert.ok(ctx.countForbiddenVietnamesePronouns("“Chị đừng lo, em sẽ làm tốt mà.”") > 0);
+        assert.ok(ctx.countForbiddenVietnamesePronouns("“Chị ơi, em không biết chuyện này.”") > 0);
+        assert.ok(ctx.countForbiddenVietnamesePronouns("“Anh nói thật đi, em không tin đâu.”") > 0);
+        assert.ok(ctx.countForbiddenVietnamesePronouns("“Cháu cảm ơn chú nhiều lắm.”") > 0);
+
+        // 2. Zero false positives on legitimate Vietnamese compounds
+        const benign = "Hắn là một vị anh hùng, nhưng vẫn phải chú ý bùa chú và chú thuật xung quanh. Hai chị em nhà họ Lâm cùng em gái và chị gái đều bác bỏ tin đồn, còn đám con cháu thì tự mình luyện công với bạn bè.";
+        assert.strictEqual(ctx.countForbiddenVietnamesePronouns(benign), 0, "Benign compounds must have 0 leaks");
+
+        // 3. Compact hard_pronoun_lock for flash-lite keeps kinship counter-example
+        assert.ok(ctx.buildHardPronounLock(true).indexOf("“Cha, ta sẽ không khiến ngươi thất vọng đâu.”") >= 0);
+
+        // 4. End-to-end execute() on gemini-3.5-flash-lite (huyen-huyen) auto-patches leaked chị/em line
+        const res = ctx.execute("他微微低头。\n“爸，我不会让你失望的。”\n林御转身离开。", "zh-CN", "vi", "chapterContent", "gemini-3.5-flash-lite", "huyen-huyen");
+        assert.strictEqual(res.ok, true);
+        assert.ok(mainSys.indexOf("“Cha, ta sẽ không khiến ngươi thất vọng đâu.”") >= 0, "Lite prompt must include kinship example");
+        assert.ok(res.data.indexOf("“Cha yên tâm, ta sẽ không khiến ngươi thất vọng đâu.”") >= 0, "Must auto-patch leaked chị/em line");
+        return "Kinship leak detection, benign compounds & flash-lite auto-patch OK";
+    }
+});
+
 let passed = 0;
 for (const t of tests) {
     try {
